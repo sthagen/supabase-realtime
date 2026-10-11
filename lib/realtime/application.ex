@@ -115,24 +115,18 @@ defmodule Realtime.Application do
         Realtime.ErlSysMon,
         Realtime.GenCounter,
         Realtime.GenRpcMetrics,
+        # Before Realtime.PromEx: its presence usage poller depends on this, and
+        # :telemetry_poller's first tick fires near-instantly (init_delay defaults to 0), not
+        # after waiting out the poll period. Starting PromEx first meant that first tick ran
+        # before this existed, and :telemetry_poller permanently drops a measurement after its
+        # first failure - so the metric died silently on every boot.
+        {Task.Supervisor, name: Realtime.TaskSupervisor},
         Realtime.PromEx,
         Realtime.TenantPromEx,
         {Realtime.Telemetry.Logger, handler_id: "telemetry-logger"},
         RealtimeWeb.Telemetry,
         Realtime.GenRpcPubSub.RegionRings,
         {Cluster.Supervisor, [topologies, [name: Realtime.ClusterSupervisor]]},
-        {Phoenix.PubSub,
-         name: Realtime.PubSub, pool_size: 10, adapter: pubsub_adapter(), broadcast_pool_size: broadcast_pool_size},
-        {Forum.Census,
-         [
-           :users,
-           [
-             partitions: user_scope_shards,
-             broadcast_interval_in_ms: user_scope_broadast_interval_in_ms,
-             discover_interval_in_ms: user_scope_discover_interval_in_ms,
-             message_module: Realtime.ForumPubSubAdapter
-           ]
-         ]},
         {Forum.Muster,
          [
            muster_scope,
@@ -154,6 +148,18 @@ defmodule Realtime.Application do
         # the Muster coordinator terminates. See Realtime.MusterDrainer.
         {Realtime.MusterDrainer,
          scope: muster_scope, drain_opts: Application.get_env(:realtime, :muster_drain_opts, [])},
+        {Phoenix.PubSub,
+         name: Realtime.PubSub, pool_size: 10, adapter: pubsub_adapter(), broadcast_pool_size: broadcast_pool_size},
+        {Forum.Census,
+         [
+           :users,
+           [
+             partitions: user_scope_shards,
+             broadcast_interval_in_ms: user_scope_broadast_interval_in_ms,
+             discover_interval_in_ms: user_scope_discover_interval_in_ms,
+             message_module: Realtime.ForumPubSubAdapter
+           ]
+         ]},
         Supervisor.child_spec({Cachex, name: Realtime.RateCounter}, id: Realtime.RateCounter),
         Supervisor.child_spec({Cachex, name: Realtime.Nodes.Cache}, id: Realtime.Nodes.Cache),
         Supervisor.child_spec(
@@ -173,7 +179,6 @@ defmodule Realtime.Application do
         {Registry, keys: :unique, name: Realtime.Registry.Unique},
         {Registry, keys: :unique, name: Realtime.Tenants.Connect.Registry},
         {Registry, keys: :unique, name: Extensions.PostgresCdcRls.ReplicationPoller.Registry},
-        {Task.Supervisor, name: Realtime.TaskSupervisor},
         {Task.Supervisor, name: Realtime.Tenants.Migrations.TaskSupervisor},
         {PartitionSupervisor,
          child_spec: {DynamicSupervisor, max_restarts: 0},
@@ -198,7 +203,7 @@ defmodule Realtime.Application do
          pool_size: presence_pool_size,
          broadcast_period: presence_broadcast_period,
          permdown_period: presence_permdown_period}
-      ] ++ extensions_supervisors() ++ janitor_tasks() ++ metrics_pusher_children() ++ zta_children
+      ] ++ extensions_supervisors() ++ janitor_tasks() ++ Realtime.MetricsPusher.child_specs() ++ zta_children
 
     database_connections = if master_region == region, do: [Realtime.Repo], else: [Replica.replica()]
 
@@ -242,14 +247,6 @@ defmodule Realtime.Application do
         Realtime.Tenants.Janitor,
         Realtime.MetricsCleaner
       ]
-    else
-      []
-    end
-  end
-
-  defp metrics_pusher_children do
-    if Application.get_env(:realtime, :metrics_pusher_enabled) do
-      [Realtime.MetricsPusher]
     else
       []
     end

@@ -9,6 +9,34 @@ defmodule Realtime.EnvTest do
     %{env: env}
   end
 
+  describe "get_float/2" do
+    test "returns the default when env is unset", %{env: env} do
+      assert Env.get_float(env, 0.5) == 0.5
+    end
+
+    test "returns nil when env is unset and no default is provided", %{env: env} do
+      assert Env.get_float(env) == nil
+    end
+
+    test "parses float and integer env values", %{env: env} do
+      System.put_env(env, "0.01")
+      assert Env.get_float(env, 0.0) == 0.01
+
+      System.put_env(env, "1")
+      assert Env.get_float(env, 0.0) == 1.0
+    end
+
+    test "raises on invalid float env values", %{env: env} do
+      System.put_env(env, "lots")
+
+      assert_raise ArgumentError, ~r/expected a Float/, fn -> Env.get_float(env, 0.0) end
+    end
+
+    test "raises when the default is not a float or nil", %{env: env} do
+      assert_raise ArgumentError, ~r/expected either Float or empty/, fn -> Env.get_float(env, 1) end
+    end
+  end
+
   describe "get_integer/2" do
     test "returns the default when env is unset", %{env: env} do
       assert Env.get_integer(env, 10) == 10
@@ -133,6 +161,47 @@ defmodule Realtime.EnvTest do
     test "does not evaluate lazy defaults when env is set", %{env: env} do
       System.put_env(env, "configured")
       assert Env.get_binary(env, fn -> flunk("default function should not be called") end) == "configured"
+    end
+  end
+
+  describe "get_key_value_list/1" do
+    test "returns an empty list when env is unset", %{env: env} do
+      assert Env.get_key_value_list(env) == []
+    end
+
+    test "returns an empty list when env is empty", %{env: env} do
+      System.put_env(env, "")
+      assert Env.get_key_value_list(env) == []
+    end
+
+    test "parses a single pair", %{env: env} do
+      System.put_env(env, "region=us-east-1")
+      assert Env.get_key_value_list(env) == [{"region", "us-east-1"}]
+    end
+
+    test "parses comma-separated pairs in order", %{env: env} do
+      System.put_env(env, "service=realtime,cluster=main")
+      assert Env.get_key_value_list(env) == [{"service", "realtime"}, {"cluster", "main"}]
+    end
+
+    test "keeps equals signs in values", %{env: env} do
+      System.put_env(env, "query=a=b")
+      assert Env.get_key_value_list(env) == [{"query", "a=b"}]
+    end
+
+    test "skips segments without an equals sign instead of raising", %{env: env} do
+      System.put_env(env, "region")
+      assert Env.get_key_value_list(env) == []
+    end
+
+    test "skips empty segments from trailing or double commas", %{env: env} do
+      System.put_env(env, "region=us-east-1,,cluster=main,")
+      assert Env.get_key_value_list(env) == [{"region", "us-east-1"}, {"cluster", "main"}]
+    end
+
+    test "trims whitespace around keys and values", %{env: env} do
+      System.put_env(env, " region = us-east-1 , cluster=main")
+      assert Env.get_key_value_list(env) == [{"region", "us-east-1"}, {"cluster", "main"}]
     end
   end
 

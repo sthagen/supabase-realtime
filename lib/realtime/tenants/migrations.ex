@@ -102,7 +102,13 @@ defmodule Realtime.Tenants.Migrations do
     {20_260_714_120_000, Migrations.AddBroadcastPersistence},
     {20_260_827_120_000, Migrations.EmptySelectColumnsReturnPrimaryKeys},
     {20_260_914_120_000, Migrations.DelegateMessagesGrantsToPostgres},
-    {20_260_916_120_000, Migrations.AllowPostgresToDelegateRealtimeSchemaUsage}
+    {20_260_916_120_000, Migrations.AllowPostgresToDelegateRealtimeSchemaUsage},
+    {20_260_922_120_000, Migrations.RevokeRealtimeSchemaGrantOptionFromRealtimeAdmin},
+    {20_260_925_120_000, Migrations.RestoreMessagesBaseGrants},
+    {20_260_928_120_000, Migrations.AddListChangesSync},
+    {20_261_002_120_000, Migrations.AddAuthorizeFunction},
+    {20_261_008_120_000, Migrations.AuthorizeReadProbesSinglePartition},
+    {20_261_009_120_000, Migrations.MessagesClockTimestampDefaults}
   ]
 
   defstruct [:tenant_external_id, :settings, migrations_ran: 0]
@@ -215,6 +221,7 @@ defmodule Realtime.Tenants.Migrations do
         backoff_type: settings.backoff_type,
         socket_options: settings.socket_options,
         parameters: [application_name: settings.application_name],
+        after_connect: after_connect(),
         ssl: settings.ssl
       ]
       |> Repo.with_dynamic_repo(fn repo ->
@@ -339,4 +346,13 @@ defmodule Realtime.Tenants.Migrations do
   """
   @spec migrations() :: [{pos_integer(), module()}]
   def migrations, do: @migrations
+
+  @doc """
+  `after_connect` for the connection these migrations run on.
+
+  They build SQL dynamically, which Multigres' gateway refuses to forward;
+  `unsafe_connection` lets it through. A no-op on plain Postgres.
+  """
+  @spec after_connect() :: {module(), atom(), [term()]}
+  def after_connect, do: {Postgrex, :query!, ["SET multigres.unsafe_connection = on", []]}
 end

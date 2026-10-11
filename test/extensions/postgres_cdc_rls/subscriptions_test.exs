@@ -14,15 +14,19 @@ defmodule Extensions.PostgresCdcRls.SubscriptionsTest do
   # context conn/tenant, so they skip the expensive tenant checkout + postgres_changes setup.
   defp maybe_checkout_tenant(%{without_db: true}), do: :ok
 
-  defp maybe_checkout_tenant(_context) do
+  defp maybe_checkout_tenant(context) do
     tenant = TestTenantDb.checkout_tenant(run_migrations: true)
 
     {:ok, db_settings} = Database.from_tenant(tenant, "realtime_rls")
+
+    # Allow individual tests to override the pool queue settings.
+    pool_opts = Map.get(context, :pool_queue, [])
 
     {:ok, conn} =
       db_settings
       |> Map.from_struct()
       |> Keyword.new()
+      |> Keyword.merge(pool_opts)
       |> Postgrex.start_link()
 
     Integrations.setup_postgres_changes(conn)
@@ -513,7 +517,7 @@ defmodule Extensions.PostgresCdcRls.SubscriptionsTest do
                  Subscriptions.create(conn, "supabase_realtime_test", params_list, self(), self())
       end
 
-      Postgrex.query!(conn, "SELECT pg_create_logical_replication_slot($1, 'wal2json')", [slot_name])
+      create_replication_slot(conn, slot_name, plugin: "wal2json")
 
       try do
         Postgrex.query!(conn, "insert into test (details) values ('hello')", [])
@@ -530,7 +534,7 @@ defmodule Extensions.PostgresCdcRls.SubscriptionsTest do
         assert UUID.string_to_binary!(visible_id) in all_sub_ids
         refute UUID.string_to_binary!(hidden_id) in all_sub_ids
       after
-        Postgrex.query(conn, "SELECT pg_drop_replication_slot($1)", [slot_name])
+        drop_replication_slot(conn, slot_name)
       end
     end
 
@@ -562,7 +566,7 @@ defmodule Extensions.PostgresCdcRls.SubscriptionsTest do
                  Subscriptions.create(conn, "supabase_realtime_test", params_list, self(), self())
       end
 
-      Postgrex.query!(conn, "SELECT pg_create_logical_replication_slot($1, 'wal2json')", [slot_name])
+      create_replication_slot(conn, slot_name, plugin: "wal2json")
 
       try do
         Postgrex.query!(conn, "insert into test (id, details) values (5, 'hello')", [])
@@ -581,7 +585,7 @@ defmodule Extensions.PostgresCdcRls.SubscriptionsTest do
         refute UUID.string_to_binary!(hidden_eq) in all_sub_ids
         refute UUID.string_to_binary!(hidden_negate) in all_sub_ids
       after
-        Postgrex.query(conn, "SELECT pg_drop_replication_slot($1)", [slot_name])
+        drop_replication_slot(conn, slot_name)
       end
     end
 
@@ -612,7 +616,7 @@ defmodule Extensions.PostgresCdcRls.SubscriptionsTest do
                  Subscriptions.create(conn, "supabase_realtime_test", params_list, self(), self())
       end
 
-      Postgrex.query!(conn, "SELECT pg_create_logical_replication_slot($1, 'wal2json')", [slot_name])
+      create_replication_slot(conn, slot_name, plugin: "wal2json")
 
       try do
         Postgrex.query!(conn, "insert into test (details) values ($1)", [obrien])
@@ -632,7 +636,7 @@ defmodule Extensions.PostgresCdcRls.SubscriptionsTest do
         assert UUID.string_to_binary!(match_in) in all_sub_ids
         refute UUID.string_to_binary!(miss_eq) in all_sub_ids
       after
-        Postgrex.query(conn, "SELECT pg_drop_replication_slot($1)", [slot_name])
+        drop_replication_slot(conn, slot_name)
       end
     end
   end
@@ -773,6 +777,7 @@ defmodule Extensions.PostgresCdcRls.SubscriptionsTest do
                )
     end
 
+    @tag :requires_direct_connection
     test "caches the subscription insert statement and reuses it across calls", %{conn: conn} do
       {:ok, subscription_params} =
         Subscriptions.parse_subscription_params(%{"schema" => "public", "table" => "test"})
@@ -908,13 +913,15 @@ defmodule Extensions.PostgresCdcRls.SubscriptionsTest do
                Subscriptions.create(conn, "supabase_realtime_test", subscription_list, self(), self())
     end
 
+    @tag pool_queue: [queue_target: 50, queue_interval: 100]
     test "subscription creation fails gracefully when the connection pool is exhausted", %{
       conn: conn
     } do
       {:ok, subscription_params} =
         Subscriptions.parse_subscription_params(%{"schema" => "public", "table" => "test"})
 
-      Task.start(fn -> Postgrex.query!(conn, "SELECT pg_sleep(11)", []) end)
+      # Just has to outlast the ~300ms the pool needs to shed the queued checkout.
+      Task.start(fn -> Postgrex.query!(conn, "SELECT pg_sleep(5)", []) end)
 
       subscription_list = [
         %{claims: %{"role" => "anon"}, id: UUID.uuid1(), subscription_params: subscription_params}
@@ -944,6 +951,44 @@ defmodule Extensions.PostgresCdcRls.SubscriptionsTest do
         })
 
       assert msg =~ "No subscription params provided"
+    end
+  end
+
+  describe "database timeouts" do
+    test "an insert cancelled by a statement timeout is retryable, not a parameter error", %{conn: conn} do
+      Postgrex.query!(conn, "SET statement_timeout = 200", [])
+      install_slow_insert_trigger(conn)
+
+      {:ok, subscription_params} =
+        Subscriptions.parse_subscription_params(%{"schema" => "public", "table" => "test"})
+
+      params_list = [%{claims: %{"role" => "anon"}, id: UUID.uuid1(), subscription_params: subscription_params}]
+
+      assert {:error, {:database_timeout, %Postgrex.Error{postgres: %{code: :query_canceled}}}} =
+               Subscriptions.create(conn, "supabase_realtime_test", params_list, self(), self())
+    end
+
+    defp install_slow_insert_trigger(conn) do
+      Postgrex.query!(
+        conn,
+        """
+          create or replace function realtime.slow_subscription_insert()
+          returns trigger language plpgsql as $$
+          begin perform pg_sleep(10); return new; end;
+          $$;
+        """,
+        []
+      )
+
+      Postgrex.query!(
+        conn,
+        """
+          create trigger slow_subscription_insert
+          before insert on realtime.subscription
+          for each row execute function realtime.slow_subscription_insert();
+        """,
+        []
+      )
     end
   end
 
@@ -1198,7 +1243,7 @@ defmodule Extensions.PostgresCdcRls.SubscriptionsTest do
         [sub_id, %{"role" => "anon"}]
       )
 
-      Postgrex.query!(conn, "SELECT pg_create_logical_replication_slot($1, 'wal2json')", [slot_name])
+      create_replication_slot(conn, slot_name, plugin: "wal2json")
 
       try do
         Postgrex.query!(conn, "insert into test (details) values ('hello')", [])
@@ -1218,7 +1263,7 @@ defmodule Extensions.PostgresCdcRls.SubscriptionsTest do
         assert Map.has_key?(wal_result["record"], "id")
         assert Map.has_key?(wal_result["record"], "details")
       after
-        Postgrex.query(conn, "SELECT pg_drop_replication_slot($1)", [slot_name])
+        drop_replication_slot(conn, slot_name)
       end
     end
 
@@ -1279,7 +1324,7 @@ defmodule Extensions.PostgresCdcRls.SubscriptionsTest do
         [sub_id, %{"role" => "anon"}]
       )
 
-      Postgrex.query!(conn, "SELECT pg_create_logical_replication_slot($1, 'wal2json')", [slot_name])
+      create_replication_slot(conn, slot_name, plugin: "wal2json")
 
       try do
         Postgrex.query!(conn, "insert into test (details) values ('hello')", [])
@@ -1299,7 +1344,7 @@ defmodule Extensions.PostgresCdcRls.SubscriptionsTest do
         assert Map.has_key?(wal_result["record"], "id")
         refute Map.has_key?(wal_result["record"], "details")
       after
-        Postgrex.query(conn, "SELECT pg_drop_replication_slot($1)", [slot_name])
+        drop_replication_slot(conn, slot_name)
       end
     end
   end
@@ -1520,7 +1565,8 @@ defmodule Extensions.PostgresCdcRls.SubscriptionsTest do
                create_subscriptions(conn, 11, role: "custom_app_role", subscription_params: subscription_params)
 
       slot_name = "test_custom_role_grant_#{:rand.uniform(999_999)}"
-      Postgrex.query!(conn, "SELECT pg_create_logical_replication_slot($1, 'wal2json')", [slot_name])
+
+      create_replication_slot(conn, slot_name, plugin: "wal2json")
 
       Postgrex.query!(conn, "insert into test (id, details) values (1, 'hello')", [])
 
@@ -1534,7 +1580,7 @@ defmodule Extensions.PostgresCdcRls.SubscriptionsTest do
       sub_ids = rows |> Enum.flat_map(fn [_wal, sub_ids] -> sub_ids end)
       assert length(sub_ids) == 11
 
-      Postgrex.query(conn, "SELECT pg_drop_replication_slot($1)", [slot_name])
+      drop_replication_slot(conn, slot_name)
     end
   end
 

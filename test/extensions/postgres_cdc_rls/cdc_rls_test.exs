@@ -97,17 +97,13 @@ defmodule Extensions.PostgresCdcRlsTest do
     end
 
     test "Replication poller toggles slot when publication tables come and go", %{tenant: tenant} do
-      # setup/0 already received the "ready" event, which fires only after the poller's init/1
-      # (and its Registry.register) has run. :sys.get_state below then blocks until the poller
-      # finishes handle_continue and has its slot prepared.
       [{poller_pid, _}] = Registry.lookup(ReplicationPoller.Registry, tenant.external_id)
 
       # Use the SubscriptionManager pub connection to drive publication state from the test —
       # the poller's own conn is owned by the poller process.
       {:ok, _manager_pid, conn} = PostgresCdcRls.get_manager_conn(tenant.external_id)
 
-      %{oids: initial_oids, slot_name: slot_name} = :sys.get_state(poller_pid)
-      refute initial_oids == %{}
+      %{slot_name: slot_name} = wait_for_poller_oids(poller_pid)
 
       assert %Postgrex.Result{rows: [[1]]} =
                Postgrex.query!(conn, "SELECT count(*)::int FROM pg_replication_slots WHERE slot_name = $1", [slot_name])
@@ -115,7 +111,12 @@ defmodule Extensions.PostgresCdcRlsTest do
       # Drop the publication: poller should drop its slot and clear oids.
       Postgrex.query!(conn, "drop publication if exists supabase_realtime_test", [])
       send(poller_pid, :check_oids)
-      %{oids: oids_after_drop, poll_ref: poll_ref_after_drop} = :sys.get_state(poller_pid)
+
+      %{oids: oids_after_drop, poll_ref: poll_ref_after_drop} =
+        case_wait :sys.get_state(poller_pid) do
+          %{oids: oids} = state when map_size(oids) == 0 -> state
+        end
+
       assert oids_after_drop == %{}
       assert poll_ref_after_drop == nil
 
@@ -125,7 +126,7 @@ defmodule Extensions.PostgresCdcRlsTest do
       # Re-create the publication: poller should recreate the slot and repopulate oids.
       Postgrex.query!(conn, "create publication supabase_realtime_test for all tables", [])
       send(poller_pid, :check_oids)
-      %{oids: oids_after_create} = :sys.get_state(poller_pid)
+      %{oids: oids_after_create} = wait_for_poller_oids(poller_pid)
       refute oids_after_create == %{}
 
       assert %Postgrex.Result{rows: [[1]]} =
@@ -136,8 +137,7 @@ defmodule Extensions.PostgresCdcRlsTest do
       [{poller_pid, _}] = Registry.lookup(ReplicationPoller.Registry, tenant.external_id)
       {:ok, _manager_pid, conn} = PostgresCdcRls.get_manager_conn(tenant.external_id)
 
-      %{oids: initial_oids, slot_name: slot_name} = :sys.get_state(poller_pid)
-      refute initial_oids == %{}
+      %{slot_name: slot_name} = wait_for_poller_oids(poller_pid)
 
       assert %Postgrex.Result{rows: [[1]]} =
                Postgrex.query!(conn, "SELECT count(*)::int FROM pg_replication_slots WHERE slot_name = $1", [slot_name])
@@ -148,7 +148,12 @@ defmodule Extensions.PostgresCdcRlsTest do
       Postgrex.query!(conn, "create publication supabase_realtime_test", [])
 
       send(poller_pid, :check_oids)
-      %{oids: oids_after_empty, poll_ref: poll_ref_after_empty} = :sys.get_state(poller_pid)
+
+      %{oids: oids_after_empty, poll_ref: poll_ref_after_empty} =
+        case_wait :sys.get_state(poller_pid) do
+          %{oids: oids} = state when map_size(oids) == 0 -> state
+        end
+
       assert oids_after_empty == %{}
       assert poll_ref_after_empty == nil
 
@@ -159,7 +164,7 @@ defmodule Extensions.PostgresCdcRlsTest do
       Postgrex.query!(conn, "alter publication supabase_realtime_test add table public.test", [])
 
       send(poller_pid, :check_oids)
-      %{oids: oids_after_add} = :sys.get_state(poller_pid)
+      %{oids: oids_after_add} = wait_for_poller_oids(poller_pid)
       refute oids_after_add == %{}
 
       assert %Postgrex.Result{rows: [[1]]} =
@@ -230,6 +235,23 @@ defmodule Extensions.PostgresCdcRlsTest do
       assert {:error, "Too many database timeouts"} =
                PostgresCdcRls.handle_after_connect({:manager_pid, self()}, postgres_extension, %{}, external_id)
     end
+
+    test "a statement timeout cancellation counts as a database timeout", %{tenant: tenant} do
+      %Tenant{extensions: extensions, external_id: external_id} = tenant
+      postgres_extension = PostgresCdc.filter_settings("postgres_cdc_rls", extensions)
+
+      expect(Subscriptions, :create, fn _conn, _publication, _subscription_list, _manager, _caller ->
+        {:error, {:database_timeout, %Postgrex.Error{postgres: %{code: :query_canceled}}}}
+      end)
+
+      assert {:error, "Too many database timeouts"} =
+               PostgresCdcRls.handle_after_connect({:manager_pid, self()}, postgres_extension, %{}, external_id)
+
+      rate = Realtime.Tenants.subscription_errors_per_second_rate(external_id, 4)
+
+      assert {:ok, %RateCounter{id: {:channel, :subscription_errors, ^external_id}, sum: 1}} =
+               RateCounterHelper.tick!(rate)
+    end
   end
 
   describe "region rebalancing" do
@@ -283,7 +305,7 @@ defmodule Extensions.PostgresCdcRlsTest do
       PostgresCdcRls.handle_connect(args)
       # Wait for it to start
       assert_receive %{event: "ready"}, 3000
-      {:ok, response} = PostgresCdcRls.handle_connect(args)
+      {:ok, response = {manager_pid, _}} = PostgresCdcRls.handle_connect(args)
 
       assert_receive {
         :telemetry,
@@ -302,7 +324,10 @@ defmodule Extensions.PostgresCdcRlsTest do
       assert %Postgrex.Result{num_rows: n} = Postgrex.query!(conn, "select id from realtime.subscription", [])
       assert n >= 1
 
-      Process.sleep(500)
+      :sys.get_state(manager_pid)
+
+      [{poller_pid, _}] = Registry.lookup(ReplicationPoller.Registry, external_id)
+      wait_for_poller_oids(poller_pid)
 
       # Insert a record
       %{rows: [[id]]} = Postgrex.query!(conn, "insert into test (details) values ('test') returning id", [])
@@ -434,7 +459,7 @@ defmodule Extensions.PostgresCdcRlsTest do
       %{node: node, response: response}
     end
 
-    test "subscribe distributed mode", %{tenant: tenant, conn: conn, node: node, response: response} do
+    test "subscribe distributed mode", %{tenant: tenant, conn: conn, node: node, response: {manager_pid, _} = response} do
       %Tenant{extensions: extensions, external_id: external_id} = tenant
       postgres_extension = PostgresCdc.filter_settings("postgres_cdc_rls", extensions)
 
@@ -446,7 +471,10 @@ defmodule Extensions.PostgresCdcRlsTest do
       assert n >= 1
 
       # Wait for subscription to be executing
-      Process.sleep(200)
+      :sys.get_state(manager_pid)
+
+      [{poller_pid, _}] = :erpc.call(node, Registry, :lookup, [ReplicationPoller.Registry, external_id])
+      wait_for_poller_oids(poller_pid)
 
       # Insert a record
       %{rows: [[id]]} = Postgrex.query!(conn, "insert into test (details) values ('test') returning id", [])
@@ -592,6 +620,18 @@ defmodule Extensions.PostgresCdcRlsTest do
     RealtimeWeb.Endpoint.subscribe(Realtime.Syn.PostgresCdc.syn_topic(tenant.external_id))
 
     %{tenant: tenant, conn: conn}
+  end
+
+  # setup/0 already received the "ready" event, but that only reflects the
+  # supervisor's manager/subs_pool metadata — it doesn't guarantee the poller
+  # has finished its own :connect/:prepare continue.
+  # So poll :sys.get_state until oids show up instead of asserting on the first read.
+  defp wait_for_poller_oids(poller_pid) do
+    case_wait :sys.get_state(poller_pid), timeout: 5000 do
+      %{oids: oids} = state when map_size(oids) > 0 -> state
+    else
+      state -> flunk("ReplicationPoller oids never populated. Last state: #{inspect(state)}")
+    end
   end
 
   defp pubsub_subscribe(external_id, event \\ "*") do

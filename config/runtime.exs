@@ -105,11 +105,19 @@ metrics_cleaner_schedule_timer_in_ms = Env.get_integer("METRICS_CLEANER_SCHEDULE
 metrics_pusher_auth = System.get_env("METRICS_PUSHER_AUTH")
 metrics_pusher_compress = Env.get_boolean("METRICS_PUSHER_COMPRESS", true)
 metrics_pusher_enabled = Env.get_boolean("METRICS_PUSHER_ENABLED", false)
-metrics_pusher_extra_labels = System.get_env("METRICS_PUSHER_EXTRA_LABELS", "")
+metrics_pusher_extra_labels = Env.get_key_value_list("METRICS_PUSHER_EXTRA_LABELS")
 metrics_pusher_interval_ms = Env.get_integer("METRICS_PUSHER_INTERVAL_MS", to_timeout(second: 30))
 metrics_pusher_timeout_ms = Env.get_integer("METRICS_PUSHER_TIMEOUT_MS", to_timeout(second: 15))
 metrics_pusher_url = System.get_env("METRICS_PUSHER_URL")
 metrics_pusher_user = System.get_env("METRICS_PUSHER_USER", "realtime")
+tenant_metrics_pusher_auth = System.get_env("TENANT_METRICS_PUSHER_AUTH")
+tenant_metrics_pusher_compress = Env.get_boolean("TENANT_METRICS_PUSHER_COMPRESS", true)
+tenant_metrics_pusher_enabled = Env.get_boolean("TENANT_METRICS_PUSHER_ENABLED", false)
+tenant_metrics_pusher_extra_labels = Env.get_key_value_list("TENANT_METRICS_PUSHER_EXTRA_LABELS")
+tenant_metrics_pusher_interval_ms = Env.get_integer("TENANT_METRICS_PUSHER_INTERVAL_MS", to_timeout(second: 30))
+tenant_metrics_pusher_timeout_ms = Env.get_integer("TENANT_METRICS_PUSHER_TIMEOUT_MS", to_timeout(second: 15))
+tenant_metrics_pusher_url = System.get_env("TENANT_METRICS_PUSHER_URL")
+tenant_metrics_pusher_user = System.get_env("TENANT_METRICS_PUSHER_USER", "realtime")
 metrics_rpc_timeout_in_ms = Env.get_integer("METRICS_RPC_TIMEOUT_IN_MS", to_timeout(second: 15))
 metrics_token_blocklist = Env.get_list("METRICS_TOKEN_BLOCKLIST", [])
 migration_partition_slots = Env.get_integer("MIGRATION_PARTITION_SLOTS", System.schedulers_online() * 2)
@@ -120,6 +128,11 @@ postgres_cdc_scope_shards = Env.get_integer("POSTGRES_CDC_SCOPE_SHARDS", 5)
 presence_broadcast_period_in_ms = Env.get_integer("PRESENCE_BROADCAST_PERIOD_IN_MS", 1_500)
 presence_permdown_period_in_ms = Env.get_integer("PRESENCE_PERMDOWN_PERIOD_IN_MS", 1_200_000)
 presence_pool_size = Env.get_integer("PRESENCE_POOL_SIZE", 10)
+presence_usage_poll_rate = Env.get_integer("PRESENCE_USAGE_POLL_RATE_MS", 60_000)
+
+presence_latency_sample_rate =
+  Env.get_float("PRESENCE_LATENCY_SAMPLE_RATE", if(config_env() == :test, do: 1.0, else: 0.0))
+
 prom_poll_rate = Env.get_integer("PROM_POLL_RATE", 5000)
 realtime_ip_version = System.get_env("REALTIME_IP_VERSION")
 rebalance_check_interval_in_ms = Env.get_integer("REBALANCE_CHECK_INTERVAL_IN_MS", to_timeout(minute: 10))
@@ -168,20 +181,6 @@ ssl_opts =
     db_ssl and is_binary(db_ssl_ca_cert) -> [cacertfile: db_ssl_ca_cert]
     db_ssl -> [verify: :verify_none]
     true -> false
-  end
-
-metrics_pusher_extra_labels =
-  case metrics_pusher_extra_labels do
-    "" ->
-      []
-
-    labels ->
-      labels
-      |> String.split(",")
-      |> Enum.map(fn pair ->
-        [k, v] = String.split(pair, "=", parts: 2)
-        {k, v}
-      end)
   end
 
 if !(db_ip_version in [nil, "ipv6", "ipv4"]),
@@ -244,6 +243,7 @@ config :realtime,
   presence_pool_size: presence_pool_size,
   presence_broadcast_period: presence_broadcast_period_in_ms,
   presence_permdown_period: presence_permdown_period_in_ms,
+  presence_latency_sample_rate: presence_latency_sample_rate,
   users_scope_shards: users_scope_shards,
   muster_scope_shards: muster_scope_shards,
   muster_drain_opts: [timeout_ms: muster_drain_timeout_ms, settle_ms: muster_drain_settle_ms],
@@ -264,7 +264,15 @@ config :realtime,
   metrics_pusher_interval_ms: metrics_pusher_interval_ms,
   metrics_pusher_timeout_ms: metrics_pusher_timeout_ms,
   metrics_pusher_compress: metrics_pusher_compress,
-  metrics_pusher_extra_labels: metrics_pusher_extra_labels
+  metrics_pusher_extra_labels: metrics_pusher_extra_labels,
+  tenant_metrics_pusher_enabled: tenant_metrics_pusher_enabled,
+  tenant_metrics_pusher_url: tenant_metrics_pusher_url,
+  tenant_metrics_pusher_user: tenant_metrics_pusher_user,
+  tenant_metrics_pusher_auth: tenant_metrics_pusher_auth,
+  tenant_metrics_pusher_interval_ms: tenant_metrics_pusher_interval_ms,
+  tenant_metrics_pusher_timeout_ms: tenant_metrics_pusher_timeout_ms,
+  tenant_metrics_pusher_compress: tenant_metrics_pusher_compress,
+  tenant_metrics_pusher_extra_labels: tenant_metrics_pusher_extra_labels
 
 if config_env() != :test && run_janitor do
   config :realtime,
@@ -421,6 +429,7 @@ if config_env() != :test do
     db_enc_write_gcm: db_enc_write_gcm,
     region: region,
     prom_poll_rate: prom_poll_rate,
+    presence_usage_poll_rate: presence_usage_poll_rate,
     slot_name_suffix: slot_name_suffix,
     max_gen_rpc_clients: max_gen_rpc_clients,
     max_gen_rpc_call_clients: max_gen_rpc_call_clients,

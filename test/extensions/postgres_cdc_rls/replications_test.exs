@@ -12,18 +12,25 @@ defmodule Extensions.PostgresCdcRls.ReplicationsTest do
     %{conn: conn, tenant: tenant}
   end
 
-  defp drop_slot_on_exit(tenant, slot_name) do
-    on_exit(fn ->
-      {:ok, conn} = Database.connect(tenant, "realtime_rls", :stop)
-      Postgrex.query(conn, "select pg_drop_replication_slot($1)", [slot_name])
-      GenServer.stop(conn)
-    end)
+  describe "synchronous_standby/1" do
+    @tag :requires_docker_backend
+    test "reports no synchronous standby when none is named", %{conn: conn} do
+      assert {:ok, false} = Replications.synchronous_standby(conn)
+    end
+
+    test "returns the error when the check fails", %{conn: conn} do
+      Postgrex.transaction(conn, fn tx ->
+        assert {:error, _} = Postgrex.query(tx, "SELECT 1/0", [])
+
+        assert {:error, %Postgrex.Error{postgres: %{code: :in_failed_sql_transaction}}} =
+                 Replications.synchronous_standby(tx)
+      end)
+    end
   end
 
   describe "prepare_replication/2" do
-    test "creates a replication slot", %{conn: conn, tenant: tenant} do
+    test "creates a replication slot", %{conn: conn} do
       slot_name = "test_slot_#{System.unique_integer([:positive])}"
-      drop_slot_on_exit(tenant, slot_name)
 
       assert {:ok, %Postgrex.Result{}} = Replications.prepare_replication(conn, slot_name)
 
@@ -31,9 +38,8 @@ defmodule Extensions.PostgresCdcRls.ReplicationsTest do
                Postgrex.query(conn, "select 1 from pg_replication_slots where slot_name = $1", [slot_name])
     end
 
-    test "is idempotent when slot already exists", %{conn: conn, tenant: tenant} do
+    test "is idempotent when slot already exists", %{conn: conn} do
       slot_name = "test_slot_#{System.unique_integer([:positive])}"
-      drop_slot_on_exit(tenant, slot_name)
 
       assert {:ok, _} = Replications.prepare_replication(conn, slot_name)
       assert {:ok, _} = Replications.prepare_replication(conn, slot_name)
@@ -62,12 +68,12 @@ defmodule Extensions.PostgresCdcRls.ReplicationsTest do
 
     test "returns slot_not_found when slot exists but has no active backend", %{conn: conn, tenant: tenant} do
       slot_name = "test_slot_#{System.unique_integer([:positive])}"
-      drop_slot_on_exit(tenant, slot_name)
 
-      # Use a permanent (non-temporary) slot via a separate connection to avoid
-      # connection state issues that temporary slots cause on the same connection
+      # The slot has to outlive the connection that made it: a temporary one would go with
+      # `slot_conn` below, and `terminate_backend` would report :slot_not_found because the
+      # slot was gone rather than because it had no backend.
       {:ok, slot_conn} = Realtime.Database.connect(tenant, "realtime_rls", :stop)
-      Postgrex.query!(slot_conn, "select pg_create_logical_replication_slot($1, 'pgoutput')", [slot_name])
+      create_replication_slot(slot_conn, slot_name, plugin: "pgoutput", temporary: false)
       GenServer.stop(slot_conn)
 
       assert {:error, :slot_not_found} = Replications.terminate_backend(conn, slot_name)
@@ -92,26 +98,26 @@ defmodule Extensions.PostgresCdcRls.ReplicationsTest do
   describe "list_changes/5" do
     @publication "supabase_realtime_test"
 
-    test "slot empty: returns only the sentinel row with slot_changes_count of 0", %{conn: conn, tenant: tenant} do
+    test "slot empty: returns only the sentinel row with slot_changes_count of 0", %{conn: conn} do
       slot_name = "test_slot_#{System.unique_integer([:positive])}"
-      drop_slot_on_exit(tenant, slot_name)
 
       {:ok, _} = Replications.prepare_replication(conn, slot_name)
 
       assert {:ok, %Postgrex.Result{rows: rows}} =
-               Replications.list_changes(conn, slot_name, @publication, 100, 1_048_576)
+               Replications.list_changes(conn,
+                 slot_name: slot_name,
+                 publication: @publication,
+                 max_changes: 100,
+                 max_record_bytes: 1_048_576
+               )
 
       assert [sentinel] = rows
       [nil, nil, nil, "[]", "{}", "{}", nil, nil, nil, slot_changes_count] = sentinel
       assert slot_changes_count == 0
     end
 
-    test "slot has changes visible to subscriber: returns real row and slot_changes_count of 1", %{
-      conn: conn,
-      tenant: tenant
-    } do
+    test "slot has changes visible to subscriber: returns real row and slot_changes_count of 1", %{conn: conn} do
       slot_name = "test_slot_#{System.unique_integer([:positive])}"
-      drop_slot_on_exit(tenant, slot_name)
 
       {:ok, subscription_params} =
         Subscriptions.parse_subscription_params(%{"event" => "*", "schema" => "public", "table" => "test"})
@@ -129,7 +135,12 @@ defmodule Extensions.PostgresCdcRls.ReplicationsTest do
       Postgrex.query!(conn, "INSERT INTO public.test (details) VALUES ('hello')", [])
 
       assert {:ok, %Postgrex.Result{rows: rows}} =
-               Replications.list_changes(conn, slot_name, @publication, 100, 1_048_576)
+               Replications.list_changes(conn,
+                 slot_name: slot_name,
+                 publication: @publication,
+                 max_changes: 100,
+                 max_record_bytes: 1_048_576
+               )
 
       assert [row] = rows
 
@@ -150,12 +161,8 @@ defmodule Extensions.PostgresCdcRls.ReplicationsTest do
     end
 
     test "slot has changes but subscriber does not match the INSERT: returns only the sentinel row with slot_changes_count of 1",
-         %{
-           conn: conn,
-           tenant: tenant
-         } do
+         %{conn: conn} do
       slot_name = "test_slot_#{System.unique_integer([:positive])}"
-      drop_slot_on_exit(tenant, slot_name)
 
       {:ok, subscription_params} =
         Subscriptions.parse_subscription_params(%{"event" => "UPDATE", "schema" => "public", "table" => "test"})
@@ -173,21 +180,39 @@ defmodule Extensions.PostgresCdcRls.ReplicationsTest do
       Postgrex.query!(conn, "INSERT INTO public.test (details) VALUES ('hello')", [])
 
       assert {:ok, %Postgrex.Result{rows: rows}} =
-               Replications.list_changes(conn, slot_name, @publication, 100, 1_048_576)
+               Replications.list_changes(conn,
+                 slot_name: slot_name,
+                 publication: @publication,
+                 max_changes: 100,
+                 max_record_bytes: 1_048_576
+               )
 
       assert [sentinel] = rows
       [nil, nil, nil, "[]", "{}", "{}", nil, nil, nil, slot_changes_count] = sentinel
       assert slot_changes_count == 1
     end
 
-    test "caches the prepared statement and reuses it across calls", %{conn: conn, tenant: tenant} do
+    @tag :requires_direct_connection
+    test "caches the prepared statement and reuses it across calls", %{conn: conn} do
       slot_name = "test_slot_#{System.unique_integer([:positive])}"
-      drop_slot_on_exit(tenant, slot_name)
 
       {:ok, _} = Replications.prepare_replication(conn, slot_name)
 
-      assert {:ok, _} = Replications.list_changes(conn, slot_name, @publication, 100, 1_048_576)
-      assert {:ok, _} = Replications.list_changes(conn, slot_name, @publication, 100, 1_048_576)
+      assert {:ok, _} =
+               Replications.list_changes(conn,
+                 slot_name: slot_name,
+                 publication: @publication,
+                 max_changes: 100,
+                 max_record_bytes: 1_048_576
+               )
+
+      assert {:ok, _} =
+               Replications.list_changes(conn,
+                 slot_name: slot_name,
+                 publication: @publication,
+                 max_changes: 100,
+                 max_record_bytes: 1_048_576
+               )
 
       # pg_prepared_statements is session-scoped and the "realtime_rls" pool has a
       # single connection, so this query observes the same backend session that ran
@@ -203,19 +228,48 @@ defmodule Extensions.PostgresCdcRls.ReplicationsTest do
       assert [["realtime_list_changes", 2]] = rows
     end
 
+    @tag :requires_direct_connection
+    test "reads with list_changes_sync where a commit can wait for a synchronous standby", %{conn: conn} do
+      slot_name = "test_slot_#{System.unique_integer([:positive])}"
+      {:ok, _} = Replications.prepare_replication(conn, slot_name)
+
+      for synchronous_standby <- [false, true, false, true, false] do
+        assert {:ok, _} =
+                 Replications.list_changes(conn,
+                   slot_name: slot_name,
+                   publication: @publication,
+                   max_changes: 100,
+                   max_record_bytes: 1_048_576,
+                   synchronous_standby: synchronous_standby
+                 )
+      end
+
+      assert {:ok, %Postgrex.Result{rows: rows}} =
+               Postgrex.query(
+                 conn,
+                 "SELECT name, generic_plans + custom_plans FROM pg_prepared_statements ORDER BY name",
+                 []
+               )
+
+      assert [["realtime_list_changes", 3], ["realtime_list_changes_sync", 2]] = rows
+    end
+
     test "slot has changes but no subscribers: returns only the sentinel row with slot_changes_count of 1", %{
-      conn: conn,
-      tenant: tenant
+      conn: conn
     } do
       slot_name = "test_slot_#{System.unique_integer([:positive])}"
-      drop_slot_on_exit(tenant, slot_name)
 
       {:ok, _} = Replications.prepare_replication(conn, slot_name)
 
       Postgrex.query!(conn, "INSERT INTO public.test (details) VALUES ('hello'), ('hithere')", [])
 
       assert {:ok, %Postgrex.Result{rows: rows}} =
-               Replications.list_changes(conn, slot_name, @publication, 100, 1_048_576)
+               Replications.list_changes(conn,
+                 slot_name: slot_name,
+                 publication: @publication,
+                 max_changes: 100,
+                 max_record_bytes: 1_048_576
+               )
 
       assert [sentinel] = rows
       [nil, nil, nil, "[]", "{}", "{}", nil, nil, nil, slot_changes_count] = sentinel
@@ -231,7 +285,8 @@ defmodule Extensions.PostgresCdcRls.ReplicationsTest do
 
     test "drops an existing inactive slot", %{conn: conn} do
       slot_name = "test_drop_slot_#{:rand.uniform(999_999)}"
-      Postgrex.query!(conn, "SELECT pg_create_logical_replication_slot($1, 'wal2json')", [slot_name])
+
+      create_replication_slot(conn, slot_name, plugin: "wal2json")
 
       assert {:ok, :dropped} = Replications.drop_replication_slot(conn, slot_name)
 
@@ -275,9 +330,14 @@ defmodule Extensions.PostgresCdcRls.ReplicationsTest do
       Postgrex.query!(conn, "INSERT INTO #{qualified} VALUES ('list_changes_test')", [])
 
       try do
-        Replications.list_changes(conn, slot, pub, 100, 1_048_576)
+        Replications.list_changes(conn,
+          slot_name: slot,
+          publication: pub,
+          max_changes: 100,
+          max_record_bytes: 1_048_576
+        )
       after
-        Postgrex.query(conn, "SELECT pg_drop_replication_slot($1)", [slot])
+        drop_replication_slot(conn, slot)
         Postgrex.query(conn, "DROP TABLE IF EXISTS #{qualified}", [])
 
         if schema != "public",

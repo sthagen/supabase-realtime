@@ -5,6 +5,7 @@ defmodule Realtime.PromEx do
   alias Realtime.PromEx.Plugins.Muster
   alias Realtime.PromEx.Plugins.OsMon
   alias Realtime.PromEx.Plugins.Phoenix
+  alias Realtime.PromEx.Plugins.Presence
   alias Realtime.PromEx.Plugins.TenantGlobal
   alias Realtime.PromEx.Plugins.Tenants
 
@@ -109,6 +110,7 @@ defmodule Realtime.PromEx do
   @impl true
   def plugins do
     poll_rate = Application.get_env(:realtime, :prom_poll_rate)
+    presence_usage_poll_rate = Application.get_env(:realtime, :presence_usage_poll_rate)
 
     [
       {Plugins.Beam, poll_rate: poll_rate, metric_prefix: [:beam]},
@@ -119,7 +121,8 @@ defmodule Realtime.PromEx do
       {TenantGlobal, poll_rate: poll_rate},
       {Distributed, poll_rate: poll_rate},
       {GenRpc, poll_rate: poll_rate},
-      {Muster, poll_rate: poll_rate}
+      {Muster, poll_rate: poll_rate},
+      {Presence, poll_rate: presence_usage_poll_rate}
     ]
   end
 

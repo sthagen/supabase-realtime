@@ -6,7 +6,6 @@ defmodule RealtimeWeb.RealtimeChannel.Assigns do
   defstruct [
     :tenant,
     :log_level,
-    :rate_counter,
     :limits,
     :tenant_topic,
     :pg_sub_ref,
@@ -25,7 +24,6 @@ defmodule RealtimeWeb.RealtimeChannel.Assigns do
   @type t :: %__MODULE__{
           tenant: String.t(),
           log_level: Logger.level(),
-          rate_counter: Realtime.RateCounter.t(),
           limits: %{
             max_events_per_second: integer(),
             max_concurrent_users: integer(),
@@ -38,7 +36,7 @@ defmodule RealtimeWeb.RealtimeChannel.Assigns do
           pg_change_params: map(),
           postgres_extension: map(),
           claims: map(),
-          jwt_secret: String.t(),
+          jwt_secret: String.t() | nil,
           jwt_jwks: map(),
           tenant_token: String.t(),
           access_token: String.t(),

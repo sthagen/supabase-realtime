@@ -54,17 +54,25 @@ defmodule Realtime.Database do
   @encrypted_keys ~w(db_host db_port db_name db_user db_password)
 
   @doc """
-  Creates a database connection struct from a tenant's stored settings.
+  Decrypts the credential fields in a tenant's stored settings.
   """
-  @spec from_settings(map(), binary(), :stop | :exp | :rand | :rand_exp) :: {:ok, t()} | {:error, :nxdomain}
-  def from_settings(settings, application_name, backoff \\ :rand_exp) do
+  @spec decrypt_settings(map()) :: map()
+  def decrypt_settings(settings) do
     decrypted_settings =
       settings
       |> Map.take(@encrypted_keys)
       |> Map.new(fn {k, v} -> {k, Crypto.decrypt!(v)} end)
 
+    Map.merge(settings, decrypted_settings)
+  end
+
+  @doc """
+  Creates a database connection struct from a tenant's stored settings.
+  """
+  @spec from_settings(map(), binary(), :stop | :exp | :rand | :rand_exp) :: {:ok, t()} | {:error, :nxdomain}
+  def from_settings(settings, application_name, backoff \\ :rand_exp) do
     settings
-    |> Map.merge(decrypted_settings)
+    |> decrypt_settings()
     |> from_plaintext_settings(application_name, backoff)
   end
 
@@ -232,6 +240,17 @@ defmodule Realtime.Database do
   end
 
   @doc """
+  Reports whether the database has the OrioleDB extension.
+  """
+  @spec orioledb(pid()) :: {:ok, boolean()} | {:error, any()}
+  def orioledb(conn) do
+    case Postgrex.query(conn, "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'orioledb')", []) do
+      {:ok, %Postgrex.Result{rows: [[orioledb]]}} -> {:ok, orioledb}
+      {:error, _} = err -> err
+    end
+  end
+
+  @doc """
   Connects to the database using the given settings.
   """
   @spec connect(Tenant.t(), binary(), :stop | :exp | :rand | :rand_exp) ::
@@ -292,6 +311,36 @@ defmodule Realtime.Database do
   catch
     :exit, reason ->
       log_error("ErrorExecutingTransaction", reason, metadata)
+      {:error, {:exit, reason}}
+  end
+
+  @doc """
+  Runs a single query on a local connection, without the round trips a transaction adds.
+
+  Mirrors `transaction/4`: with a `:telemetry` event in `opts` it emits the query latency for
+  `:tenant_id`, and a raised error or an exit comes back as an error tuple. The remaining opts go
+  to `Postgrex.query/4`.
+  """
+  @spec query(DBConnection.conn(), iodata(), list(), keyword(), keyword()) ::
+          {:ok, Postgrex.Result.t()} | {:error, any()}
+  def query(db_conn, statement, params, opts \\ [], metadata \\ []) do
+    {telemetry, opts} = Keyword.pop(opts, :telemetry)
+    {tenant_id, opts} = Keyword.pop(opts, :tenant_id)
+
+    if telemetry do
+      {latency, value} = :timer.tc(Postgrex, :query, [db_conn, statement, params, opts], :millisecond)
+      Telemetry.execute(telemetry, %{latency: latency}, %{tenant: tenant_id})
+      value
+    else
+      Postgrex.query(db_conn, statement, params, opts)
+    end
+  rescue
+    e ->
+      log_error("ErrorExecutingQuery", e, metadata)
+      {:error, e}
+  catch
+    :exit, reason ->
+      log_error("ErrorExecutingQuery", reason, metadata)
       {:error, {:exit, reason}}
   end
 

@@ -5,6 +5,7 @@ defmodule RealtimeWeb.RealtimeChannelTest do
   setup :set_mimic_from_context
 
   import ExUnit.CaptureLog
+  import WaitForIt
 
   alias Phoenix.Channel.Server
   alias Phoenix.Socket
@@ -12,6 +13,7 @@ defmodule RealtimeWeb.RealtimeChannelTest do
   alias Realtime.Tenants.Authorization
   alias Realtime.Tenants.Connect
   alias Realtime.RateCounter
+  alias Realtime.Tenants
   alias RealtimeWeb.UserSocket
 
   setup do
@@ -633,6 +635,173 @@ defmodule RealtimeWeb.RealtimeChannelTest do
 
       refute_receive %Socket.Message{}
     end
+
+    test "private broadcast but Connect had an RPC error", %{tenant: tenant} do
+      jwt = Generators.generate_jwt_token(tenant)
+      {:ok, %Socket{} = socket} = connect(UserSocket, %{"log_level" => "warning"}, conn_opts(tenant, jwt))
+
+      assert %Socket{channel_pid: channel_pid} =
+               socket = subscribe_and_join!(socket, "realtime:test", %{"config" => %{"private" => true}})
+
+      log =
+        capture_log(fn ->
+          expect(Connect, :lookup_or_start_connection, fn _ -> {:error, :rpc_error, :timeout} end)
+          allow(Connect, self(), channel_pid)
+
+          push(socket, "broadcast", %{"event" => "my_event", "payload" => %{"hello" => "world"}})
+
+          # Waits for the channel to handle the broadcast
+          :sys.get_state(channel_pid)
+        end)
+
+      assert log =~ "UnableToHandleBroadcast: :timeout"
+      assert Process.alive?(channel_pid)
+    end
+
+    test "private broadcast with ack but Connect had an RPC error", %{tenant: tenant} do
+      jwt = Generators.generate_jwt_token(tenant)
+      {:ok, %Socket{} = socket} = connect(UserSocket, %{"log_level" => "warning"}, conn_opts(tenant, jwt))
+
+      config = %{"config" => %{"private" => true, "broadcast" => %{"ack" => true}}}
+      assert %Socket{channel_pid: channel_pid} = socket = subscribe_and_join!(socket, "realtime:test", config)
+
+      log =
+        capture_log(fn ->
+          expect(Connect, :lookup_or_start_connection, fn _ -> {:error, :rpc_error, :timeout} end)
+          allow(Connect, self(), channel_pid)
+
+          ref = push(socket, "broadcast", %{"event" => "my_event", "payload" => %{"hello" => "world"}})
+          assert_receive %Socket.Reply{ref: ^ref, status: :error, payload: %{error: :unable_to_handle_broadcast}}, 500
+        end)
+
+      assert log =~ "UnableToHandleBroadcast: :timeout"
+    end
+
+    test "private broadcast with ack but Connect had an unknown error", %{tenant: tenant} do
+      jwt = Generators.generate_jwt_token(tenant)
+      {:ok, %Socket{} = socket} = connect(UserSocket, %{"log_level" => "warning"}, conn_opts(tenant, jwt))
+
+      config = %{"config" => %{"private" => true, "broadcast" => %{"ack" => true}}}
+      assert %Socket{channel_pid: channel_pid} = socket = subscribe_and_join!(socket, "realtime:test", config)
+
+      log =
+        capture_log(fn ->
+          expect(Connect, :lookup_or_start_connection, fn _ -> {:error, :something_unexpected} end)
+          allow(Connect, self(), channel_pid)
+
+          ref = push(socket, "broadcast", %{"event" => "my_event", "payload" => %{"hello" => "world"}})
+          assert_receive %Socket.Reply{ref: ^ref, status: :error, payload: %{error: :unable_to_handle_broadcast}}, 500
+        end)
+
+      assert log =~ "UnableToHandleBroadcast: :something_unexpected"
+    end
+
+    test "private broadcast with ack but Connect reached the connect rate limit", %{tenant: tenant} do
+      jwt = Generators.generate_jwt_token(tenant)
+      {:ok, %Socket{} = socket} = connect(UserSocket, %{"log_level" => "warning"}, conn_opts(tenant, jwt))
+
+      config = %{"config" => %{"private" => true, "broadcast" => %{"ack" => true}}}
+      assert %Socket{channel_pid: channel_pid} = socket = subscribe_and_join!(socket, "realtime:test", config)
+
+      log =
+        capture_log(fn ->
+          expect(Connect, :lookup_or_start_connection, fn _ -> {:error, :connect_rate_limit_reached} end)
+          allow(Connect, self(), channel_pid)
+
+          ref = push(socket, "broadcast", %{"event" => "my_event", "payload" => %{"hello" => "world"}})
+
+          assert_receive %Socket.Reply{
+                           ref: ^ref,
+                           status: :error,
+                           payload: %{error: :database_connection_rate_limit_reached}
+                         },
+                         500
+        end)
+
+      assert log =~ "DatabaseConnectionRateLimitReached: :connect_rate_limit_reached"
+    end
+
+    test "private broadcast with ack but Connect was initializing", %{tenant: tenant} do
+      jwt = Generators.generate_jwt_token(tenant)
+      {:ok, %Socket{} = socket} = connect(UserSocket, %{"log_level" => "warning"}, conn_opts(tenant, jwt))
+
+      config = %{"config" => %{"private" => true, "broadcast" => %{"ack" => true}}}
+      assert %Socket{channel_pid: channel_pid} = socket = subscribe_and_join!(socket, "realtime:test", config)
+
+      log =
+        capture_log(fn ->
+          expect(Connect, :lookup_or_start_connection, fn _ -> {:error, :initializing} end)
+          allow(Connect, self(), channel_pid)
+
+          ref = push(socket, "broadcast", %{"event" => "my_event", "payload" => %{"hello" => "world"}})
+
+          assert_receive %Socket.Reply{ref: ^ref, status: :error, payload: %{error: :initializing_project_connection}},
+                         500
+        end)
+
+      assert log =~ "InitializingProjectConnection: :initializing"
+    end
+
+    test "private broadcast with ack but Connect was initializing the database connection", %{tenant: tenant} do
+      jwt = Generators.generate_jwt_token(tenant)
+      {:ok, %Socket{} = socket} = connect(UserSocket, %{"log_level" => "warning"}, conn_opts(tenant, jwt))
+
+      config = %{"config" => %{"private" => true, "broadcast" => %{"ack" => true}}}
+      assert %Socket{channel_pid: channel_pid} = socket = subscribe_and_join!(socket, "realtime:test", config)
+
+      log =
+        capture_log(fn ->
+          expect(Connect, :lookup_or_start_connection, fn _ -> {:error, :tenant_database_connection_initializing} end)
+          allow(Connect, self(), channel_pid)
+
+          ref = push(socket, "broadcast", %{"event" => "my_event", "payload" => %{"hello" => "world"}})
+
+          assert_receive %Socket.Reply{ref: ^ref, status: :error, payload: %{error: :initializing_project_connection}},
+                         500
+        end)
+
+      assert log =~ "InitializingProjectConnection: :tenant_database_connection_initializing"
+    end
+
+    test "private broadcast with ack but Connect had too many connections", %{tenant: tenant} do
+      jwt = Generators.generate_jwt_token(tenant)
+      {:ok, %Socket{} = socket} = connect(UserSocket, %{"log_level" => "warning"}, conn_opts(tenant, jwt))
+
+      config = %{"config" => %{"private" => true, "broadcast" => %{"ack" => true}}}
+      assert %Socket{channel_pid: channel_pid} = socket = subscribe_and_join!(socket, "realtime:test", config)
+
+      log =
+        capture_log(fn ->
+          expect(Connect, :lookup_or_start_connection, fn _ -> {:error, :tenant_db_too_many_connections} end)
+          allow(Connect, self(), channel_pid)
+
+          ref = push(socket, "broadcast", %{"event" => "my_event", "payload" => %{"hello" => "world"}})
+
+          assert_receive %Socket.Reply{ref: ^ref, status: :error, payload: %{error: :database_lack_of_connections}},
+                         500
+        end)
+
+      assert log =~ "DatabaseLackOfConnections: :tenant_db_too_many_connections"
+    end
+
+    test "private broadcast with ack but Connect had the tenant database unavailable", %{tenant: tenant} do
+      jwt = Generators.generate_jwt_token(tenant)
+      {:ok, %Socket{} = socket} = connect(UserSocket, %{"log_level" => "warning"}, conn_opts(tenant, jwt))
+
+      config = %{"config" => %{"private" => true, "broadcast" => %{"ack" => true}}}
+      assert %Socket{channel_pid: channel_pid} = socket = subscribe_and_join!(socket, "realtime:test", config)
+
+      log =
+        capture_log(fn ->
+          expect(Connect, :lookup_or_start_connection, fn _ -> {:error, :tenant_database_unavailable} end)
+          allow(Connect, self(), channel_pid)
+
+          ref = push(socket, "broadcast", %{"event" => "my_event", "payload" => %{"hello" => "world"}})
+          assert_receive %Socket.Reply{ref: ^ref, status: :error, payload: %{error: :unable_to_connect_to_project}}, 500
+        end)
+
+      assert log =~ "UnableToConnectToProject: :tenant_database_unavailable"
+    end
   end
 
   describe "presence" do
@@ -855,6 +1024,67 @@ defmodule RealtimeWeb.RealtimeChannelTest do
       assert_receive %Socket.Message{event: "presence_state"}, 500
       assert socket.assigns.presence_enabled? == true
     end
+
+    @tag policies: [:authenticated_all_topic_read]
+    test "private presence track but Connect had an RPC error", %{tenant: tenant} do
+      jwt = Generators.generate_jwt_token(tenant)
+      {:ok, %Socket{} = socket} = connect(UserSocket, %{"log_level" => "warning"}, conn_opts(tenant, jwt))
+
+      config = %{"config" => %{"private" => true, "presence" => %{"enabled" => true}}}
+      assert %Socket{channel_pid: channel_pid} = socket = subscribe_and_join!(socket, "realtime:test", config)
+
+      assert_receive %Socket.Message{topic: "realtime:test", event: "presence_state"}, 500
+
+      log =
+        capture_log(fn ->
+          expect(Connect, :lookup_or_start_connection, fn _ -> {:error, :rpc_error, :timeout} end)
+          allow(Connect, self(), channel_pid)
+
+          ref = push(socket, "presence", %{"type" => "presence", "event" => "TRACK", "payload" => %{"user" => "a"}})
+          assert_receive %Socket.Reply{ref: ^ref, status: :error}, 500
+        end)
+
+      assert log =~ "UnableToHandlePresence: :timeout"
+      assert Process.alive?(channel_pid)
+    end
+
+    for {name, key} <- [map: %{"a" => 1}, list_of_maps: [%{"a" => 1}], list: [1, 2, 3]] do
+      test "presence key that is a #{name} falls back to a generated key", %{tenant: tenant} do
+        jwt = Generators.generate_jwt_token(tenant)
+        {:ok, %Socket{} = socket} = connect(UserSocket, %{"log_level" => "warning"}, conn_opts(tenant, jwt))
+
+        config = %{"config" => %{"presence" => %{"enabled" => true, "key" => unquote(Macro.escape(key))}}}
+
+        {{:ok, _, %Socket{} = socket}, _log} = with_log(fn -> subscribe_and_join(socket, "realtime:test", config) end)
+
+        assert_receive %Socket.Message{topic: "realtime:test", event: "presence_state"}, 500
+
+        ref = push(socket, "presence", %{"type" => "presence", "event" => "TRACK", "payload" => %{"user" => "a"}})
+        assert_receive %Socket.Reply{ref: ^ref, status: :ok}, 500
+
+        # Phoenix.Presence builds this diff by calling to_string/1 on the key; an untrackable key crashes the shard instead
+        assert_receive %Socket.Message{topic: "realtime:test", event: "presence_diff", payload: %{joins: joins}}, 500
+        assert [key] = Map.keys(joins)
+        assert {:ok, _} = UUID.info(key)
+      end
+    end
+
+    for {key, expected} <- [{true, "true"}, {123, "123"}] do
+      test "presence key #{inspect(key)} is tracked as #{inspect(expected)}", %{tenant: tenant} do
+        jwt = Generators.generate_jwt_token(tenant)
+        {:ok, %Socket{} = socket} = connect(UserSocket, %{"log_level" => "warning"}, conn_opts(tenant, jwt))
+
+        config = %{"config" => %{"presence" => %{"enabled" => true, "key" => unquote(key)}}}
+        assert {:ok, _, %Socket{} = socket} = subscribe_and_join(socket, "realtime:test", config)
+        assert_receive %Socket.Message{topic: "realtime:test", event: "presence_state"}, 500
+
+        ref = push(socket, "presence", %{"type" => "presence", "event" => "TRACK", "payload" => %{"user" => "a"}})
+        assert_receive %Socket.Reply{ref: ^ref, status: :ok}, 500
+
+        assert_receive %Socket.Message{topic: "realtime:test", event: "presence_diff", payload: %{joins: joins}}, 500
+        assert Map.keys(joins) == [unquote(expected)]
+      end
+    end
   end
 
   describe "unexpected errors" do
@@ -958,6 +1188,63 @@ defmodule RealtimeWeb.RealtimeChannelTest do
         end)
 
       refute log =~ "ChannelRateLimitReached"
+    end
+  end
+
+  describe "concurrent connection counting" do
+    test "a connected socket is not counted until it joins a channel", %{tenant: tenant} do
+      jwt = Generators.generate_jwt_token(tenant)
+      {:ok, %Socket{} = socket} = connect(UserSocket, %{"log_level" => "warning"}, conn_opts(tenant, jwt))
+
+      refute Realtime.UsersCounter.already_counted?(socket.transport_pid, tenant.external_id)
+      assert Realtime.UsersCounter.tenant_users(tenant.external_id, node()) == 0
+
+      assert {:ok, _, %Socket{}} = subscribe_and_join(socket, "realtime:test", %{})
+
+      assert Realtime.UsersCounter.already_counted?(socket.transport_pid, tenant.external_id)
+      assert Realtime.UsersCounter.tenant_users(tenant.external_id, node()) == 1
+    end
+
+    test "a socket that joins multiple channels is counted once", %{tenant: tenant} do
+      jwt = Generators.generate_jwt_token(tenant)
+      {:ok, %Socket{} = socket} = connect(UserSocket, %{"log_level" => "warning"}, conn_opts(tenant, jwt))
+
+      assert {:ok, _, %Socket{}} = subscribe_and_join(socket, "realtime:test1", %{})
+      assert {:ok, _, %Socket{}} = subscribe_and_join(socket, "realtime:test2", %{})
+      assert {:ok, _, %Socket{}} = subscribe_and_join(socket, "realtime:test3", %{})
+
+      assert Realtime.UsersCounter.tenant_users(tenant.external_id, node()) == 1
+    end
+  end
+
+  describe "maximum number of events per second" do
+    test "applies a raised limit once the rate counter restarts", %{tenant: tenant} do
+      {:ok, tenant} = Realtime.Api.update_tenant_by_external_id(tenant.external_id, %{max_events_per_second: 1})
+
+      jwt = Generators.generate_jwt_token(tenant)
+      {:ok, %Socket{} = socket} = connect(UserSocket, %{"log_level" => "warning"}, conn_opts(tenant, jwt))
+      assert {:ok, _, %Socket{} = socket} = subscribe_and_join(socket, "realtime:test", %{})
+      rate_counter_id = Tenants.events_per_second_key(tenant)
+
+      {:ok, _} = Realtime.Api.update_tenant_by_external_id(tenant.external_id, %{max_events_per_second: 1_000})
+
+      # The update stops the RateCounter; the next get/1 starts a new one once its cache entry expires
+      wait!(Cachex.get(RateCounter, rate_counter_id) == {:ok, nil}, timeout: 3_000, interval: 50)
+
+      # The dispatcher sending :check_rate_counter is what gets the RateCounter again
+      send(socket.channel_pid, :check_rate_counter)
+      :sys.get_state(socket.channel_pid)
+
+      Realtime.GenCounter.add(rate_counter_id, 100)
+
+      assert {:ok, %RateCounter{limit: %{value: 1_000, triggered: false}}} =
+               RateCounterHelper.tick!(Tenants.events_per_second_rate(tenant.external_id, 1_000))
+
+      send(socket.channel_pid, :check_rate_counter)
+      :sys.get_state(socket.channel_pid)
+
+      refute_push "system", %{message: "Too many messages per second"}
+      assert Process.alive?(socket.channel_pid)
     end
   end
 
@@ -1886,6 +2173,111 @@ defmodule RealtimeWeb.RealtimeChannelTest do
       assert log =~ "InvalidJWTToken: Token has expired"
       assert log =~ "sub=#{sub}"
     end
+
+    test "api_key for a tenant that only has a JWKS returns an error", %{tenant: tenant} do
+      jwks = %{"keys" => [%{"kty" => "RSA", "kid" => "some_other_kid"}]}
+
+      {:ok, tenant} =
+        Realtime.Api.update_tenant_by_external_id(tenant.external_id, %{jwt_secret: nil, jwt_jwks: jwks})
+
+      Realtime.Tenants.Cache.update_cache(tenant)
+
+      api_key =
+        Generators.generate_jwt_token("another secret", %{
+          role: "authenticated",
+          exp: System.system_time(:second) + 100_000
+        })
+
+      log =
+        capture_log(fn ->
+          assert {:error, {:error, :error_generating_signer}} =
+                   connect(UserSocket, %{"log_level" => "warning"}, conn_opts(tenant, api_key))
+
+          Process.sleep(300)
+        end)
+
+      assert log =~ "ErrorConnectingToWebsocket"
+    end
+  end
+
+  describe "tenant that only has JWKS" do
+    @oct_kid "oct-key-1"
+    @oct_secret "jwks-only-tenant-secret"
+
+    setup %{tenant: tenant} do
+      jwks = %{"keys" => [%{"kty" => "oct", "kid" => @oct_kid, "k" => Base.url_encode64(@oct_secret, padding: false)}]}
+
+      {:ok, tenant} =
+        Realtime.Api.update_tenant_by_external_id(tenant.external_id, %{jwt_secret: nil, jwt_jwks: jwks})
+
+      Realtime.Tenants.Cache.update_cache(tenant)
+
+      %{tenant: tenant}
+    end
+
+    test "connects, joins and refreshes its access_token with JWKS-signed tokens", %{tenant: tenant} do
+      assert tenant.jwt_secret == nil
+
+      {:ok, %Socket{} = socket} =
+        connect(UserSocket, %{"log_level" => "warning"}, conn_opts(tenant, oct_token("connect")))
+
+      %Socket{channel_pid: channel_pid} = socket = subscribe_and_join!(socket, "realtime:test", %{})
+
+      new_token = oct_token("refresh")
+      push(socket, "access_token", %{"access_token" => new_token})
+      assert Server.socket(channel_pid).assigns.access_token == new_token
+
+      # The periodic re-confirmation also verifies against the JWKS alone
+      send(channel_pid, :confirm_token)
+      assert Server.socket(channel_pid).assigns.access_token == new_token
+      assert Process.alive?(channel_pid)
+    end
+
+    test "shuts down with JwtSignerError when refreshed with an HS256 token without kid", %{tenant: tenant} do
+      {:ok, %Socket{} = socket} =
+        connect(UserSocket, %{"log_level" => "warning"}, conn_opts(tenant, oct_token("connect")))
+
+      %Socket{channel_pid: channel_pid} = socket = subscribe_and_join!(socket, "realtime:test", %{})
+
+      log =
+        capture_log(fn ->
+          push(socket, "access_token", %{"access_token" => Generators.generate_jwt_token("another secret")})
+          assert_process_down(channel_pid)
+        end)
+
+      assert log =~ "JwtSignerError"
+
+      assert_receive %Socket.Message{
+        event: "system",
+        payload: %{message: "Failed to generate JWT signer, check your JWT secret or JWKS configuration"}
+      }
+    end
+
+    test "shuts down with JwtSignerError when re-confirmation cannot generate a signer", %{tenant: tenant} do
+      {:ok, %Socket{} = socket} =
+        connect(UserSocket, %{"log_level" => "warning"}, conn_opts(tenant, oct_token("connect")))
+
+      %Socket{channel_pid: channel_pid} = subscribe_and_join!(socket, "realtime:test", %{})
+
+      log =
+        capture_log(fn ->
+          expect(RealtimeWeb.ChannelsAuthorization, :authorize_conn, fn _, _, _ ->
+            {:error, :error_generating_signer}
+          end)
+
+          allow(RealtimeWeb.ChannelsAuthorization, self(), channel_pid)
+
+          send(channel_pid, :confirm_token)
+          assert_process_down(channel_pid)
+        end)
+
+      assert log =~ "JwtSignerError"
+
+      assert_receive %Socket.Message{
+        event: "system",
+        payload: %{message: "Failed to generate JWT signer, check your JWT secret or JWKS configuration"}
+      }
+    end
   end
 
   describe "checks tenant db connectivity" do
@@ -2000,6 +2392,12 @@ defmodule RealtimeWeb.RealtimeChannelTest do
     |> Enum.map(fn [token | _] -> token end)
   end
 
+  defp oct_token(sub) do
+    signer = Joken.Signer.create("HS256", @oct_secret, %{"kid" => @oct_kid})
+    claims = %{"role" => "authenticated", "sub" => sub, "exp" => System.system_time(:second) + 10_000}
+    Joken.generate_and_sign!(%{}, claims, signer)
+  end
+
   # The throttle only treats a token as a new refresh if it differs from the current and held ones,
   # so each one needs a distinct `sub`.
   defp distinct_token(tenant, sub) do
@@ -2017,4 +2415,133 @@ defmodule RealtimeWeb.RealtimeChannelTest do
   end
 
   defp rls_context(_), do: :ok
+
+  describe "handle_info {:authorize_presence_diff, msg}" do
+    alias Phoenix.Socket.Broadcast
+    alias RealtimeWeb.RealtimeChannel
+
+    setup %{tenant: tenant} do
+      id = {__MODULE__, tenant.external_id}
+
+      :telemetry.attach_many(
+        id,
+        [[:realtime, :presence, :notify, :latency], [:realtime, :presence, :notify, :discarded]],
+        &__MODULE__.handle_presence_telemetry/4,
+        %{pid: self(), tenant: tenant.external_id}
+      )
+
+      on_exit(fn -> :telemetry.detach(id) end)
+      :ok
+    end
+
+    test "pushes the diff stripped and records it over the channel path when presence.read is granted", %{
+      tenant: tenant
+    } do
+      tenant_id = tenant.external_id
+      socket = presence_socket(tenant, true)
+      diff = presence_diff(%{ts: System.system_time(:millisecond) - 5, node: "elsewhere"})
+
+      assert {:noreply, _socket} = RealtimeChannel.handle_info({:authorize_presence_diff, diff}, socket)
+
+      assert_receive {:socket_push, :text, json}
+
+      assert %{"event" => "presence_diff", "payload" => %{"joins" => %{"alice" => %{"metas" => [meta]}}}} =
+               Jason.decode!(json)
+
+      assert meta["name"] == "alice"
+      refute Map.has_key?(meta, "_rt")
+
+      assert_receive {:telemetry, [:realtime, :presence, :notify, :latency], %{latency: latency},
+                      %{tenant: ^tenant_id, path: :channel, origin: :remote, action: :track}}
+
+      assert latency >= 5
+      refute_receive {:telemetry, _, _, _}
+    end
+
+    test "drops the diff and records nothing when presence.read is denied", %{tenant: tenant} do
+      socket = presence_socket(tenant, false)
+      diff = presence_diff(%{ts: System.system_time(:millisecond), node: "elsewhere"})
+
+      assert {:noreply, _socket} = RealtimeChannel.handle_info({:authorize_presence_diff, diff}, socket)
+
+      refute_receive {:socket_push, _, _}
+      refute_receive {:telemetry, _, _, _}
+    end
+
+    test "pushes an unsampled diff and records nothing", %{tenant: tenant} do
+      socket = presence_socket(tenant, true)
+      diff = presence_diff_with(%{"alice" => %{metas: [%{"name" => "alice", :phx_ref => "a1"}]}})
+
+      assert {:noreply, _socket} = RealtimeChannel.handle_info({:authorize_presence_diff, diff}, socket)
+
+      assert_receive {:socket_push, :text, json}
+      assert %{"event" => "presence_diff", "payload" => %{"joins" => %{"alice" => _}}} = Jason.decode!(json)
+      refute_receive {:telemetry, _, _, _}
+    end
+
+    test "records one observation per stamped join, telling local from remote and track from update", %{
+      tenant: tenant
+    } do
+      tenant_id = tenant.external_id
+      socket = presence_socket(tenant, true)
+      now = System.system_time(:millisecond)
+      local_node = Realtime.Nodes.short_node_id_from_name(node())
+
+      diff =
+        presence_diff_with(%{
+          "alice" => %{metas: [%{"name" => "alice", :phx_ref => "a1", :_rt => %{ts: now - 2, node: local_node}}]},
+          "bob" => %{
+            metas: [
+              %{"name" => "bob", :phx_ref => "b2", :phx_ref_prev => "b1", :_rt => %{ts: now - 800, node: "other"}}
+            ]
+          }
+        })
+
+      assert {:noreply, _socket} = RealtimeChannel.handle_info({:authorize_presence_diff, diff}, socket)
+
+      assert_receive {:socket_push, :text, json}
+      refute json |> IO.iodata_to_binary() |> String.contains?("_rt")
+
+      events =
+        for _ <- 1..2 do
+          assert_receive {:telemetry, [:realtime, :presence, :notify, :latency], _,
+                          %{tenant: ^tenant_id, path: :channel} = metadata}
+
+          {metadata.action, metadata.origin}
+        end
+
+      assert Enum.sort(events) == [{:track, :local}, {:update, :remote}]
+      refute_receive {:telemetry, _, _, _}
+    end
+
+    defp presence_socket(tenant, read?) do
+      %Socket{
+        joined: true,
+        topic: "realtime:room",
+        transport_pid: self(),
+        serializer: Phoenix.Socket.V1.JSONSerializer,
+        assigns: %{
+          private?: true,
+          tenant: tenant.external_id,
+          presence_enabled?: true,
+          policies: %Authorization.Policies{
+            presence: %Authorization.Policies.PresencePolicies{read: read?, write: true}
+          }
+        }
+      }
+    end
+
+    # A sampled diff as the dispatcher hands it over: the envelope is still on the meta.
+    defp presence_diff(stamp) do
+      presence_diff_with(%{"alice" => %{metas: [%{"name" => "alice", :phx_ref => "a1", :_rt => stamp}]}})
+    end
+
+    defp presence_diff_with(joins) do
+      %Broadcast{topic: "realtime:room", event: "presence_diff", payload: %{joins: joins, leaves: %{}}}
+    end
+  end
+
+  def handle_presence_telemetry(event, measurements, metadata, %{pid: pid, tenant: tenant}) do
+    if metadata[:tenant] == tenant, do: send(pid, {:telemetry, event, measurements, metadata})
+  end
 end
