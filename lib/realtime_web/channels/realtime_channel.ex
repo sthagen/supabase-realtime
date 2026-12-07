@@ -25,6 +25,8 @@ defmodule RealtimeWeb.RealtimeChannel do
   alias Realtime.Tenants.Authorization.Policies.BroadcastPolicies
   alias Realtime.Tenants.Cache
   alias Realtime.Tenants.Connect
+  alias Realtime.Tenants.NodeJoinBudget
+  alias Realtime.TokenBucket
   alias Realtime.UsersCounter
 
   alias RealtimeWeb.Channels.Payloads.Broadcast.Replay
@@ -33,7 +35,7 @@ defmodule RealtimeWeb.RealtimeChannel do
   alias RealtimeWeb.RealtimeChannel.BroadcastHandler
   alias RealtimeWeb.RealtimeChannel.MessageDispatcher
   alias RealtimeWeb.RealtimeChannel.PresenceHandler
-  alias RealtimeWeb.RealtimeChannel.Tracker
+  alias RealtimeWeb.RequestMetrics
 
   # A JWT `exp` can be arbitrarily far in the future and `Process.send_after/3` rejects delays past
   # Erlang's maximum supported time value, so the re-confirmation timer is capped at this interval.
@@ -45,20 +47,36 @@ defmodule RealtimeWeb.RealtimeChannel do
   @postgres_subscribe_error_code "RealtimeDisabledForConfiguration"
   @postgres_cdc_down Realtime.Syn.PostgresCdc.down_event()
   @fullsweep_after Application.compile_env!(:realtime, :websocket_fullsweep_after)
+  @node_join_budget_flag "node_join_budget"
+  @socket_join_limit_flag "socket_join_limit"
+  @socket_broadcast_limit_flag "socket_broadcast_limit"
 
   @impl true
   def join("realtime:", _params, socket) do
-    # `terminate/2` untracks every channel process, including one whose join was rejected, so
-    # this clause has to track too. Otherwise the socket's other channels are untracked in its
-    # place and the Tracker reaps a transport that still has channels open.
-    Tracker.track(socket.transport_pid)
-
     socket
     |> log_error("TopicNameRequired", "You must provide a topic name")
     |> join_error()
   end
 
-  def join("realtime:" <> sub_topic = topic, params, socket) do
+  # The socket's join bucket is checked before anything else
+  def join("realtime:" <> _ = topic, params, socket) do
+    case take_join_token(socket) do
+      :ok ->
+        join_topic(topic, params, socket)
+
+      :error ->
+        socket
+        |> maybe_log_error("SocketJoinRateLimitReached", "Too many joins on this socket")
+        |> join_error()
+    end
+  end
+
+  # The flag is read on every join so switching it off takes effect without sockets reconnecting
+  defp take_join_token(%{assigns: %{tenant: tenant_id}, private: %{join_bucket: join_bucket}}) do
+    if FeatureFlags.enabled?(@socket_join_limit_flag, tenant_id), do: TokenBucket.take(join_bucket), else: :ok
+  end
+
+  defp join_topic("realtime:" <> sub_topic = topic, params, socket) do
     %{
       assigns: %{tenant: tenant_id, log_level: log_level},
       channel_pid: channel_pid,
@@ -68,7 +86,6 @@ defmodule RealtimeWeb.RealtimeChannel do
 
     Process.flag(:max_heap_size, max_heap_size())
     Process.flag(:fullsweep_after, @fullsweep_after)
-    Tracker.track(socket.transport_pid)
     Logger.metadata(external_id: tenant_id, project: tenant_id)
     Logger.put_process_level(self(), log_level)
 
@@ -96,15 +113,17 @@ defmodule RealtimeWeb.RealtimeChannel do
          socket = assign(socket, PresenceHandler.join(join, tenant)),
          :ok <- only_private?(tenant, socket),
          :ok <- limit_max_users(tenant, transport_pid),
-         :ok <- limit_joins(tenant, socket),
+         :ok <- limit_node_joins(tenant),
+         :ok <- count_join(tenant),
          :ok <- limit_channels(tenant, socket),
          {:ok, claims, confirm_token_ref} <- confirm_token(socket),
          socket = assign_authorization_context(socket, sub_topic, claims),
          {:ok, db_conn} <- Connect.lookup_or_start_connection(tenant_id),
          {:ok, socket} <- maybe_assign_policies(sub_topic, db_conn, socket),
          :ok <- can_replay?(params["config"], sub_topic, socket),
+         tenant_metadata = Realtime.Telemetry.tenant_metadata(tenant),
          {:ok, replayed_message_ids} <-
-           maybe_replay_messages(params["config"], sub_topic, db_conn, tenant_id, socket.assigns.private?) do
+           maybe_replay_messages(params["config"], sub_topic, db_conn, tenant_metadata, socket.assigns.private?) do
       tenant_topic = Tenants.tenant_topic(tenant_id, sub_topic, !socket.assigns.private?)
 
       # fastlane subscription
@@ -163,9 +182,13 @@ defmodule RealtimeWeb.RealtimeChannel do
 
       socket = assign(socket, PresenceHandler.join_rate_limits(tenant))
 
-      # Start presence and add user if presence is enabled
-      presence_enabled? = socket.assigns.presence_enabled?
-      if presence_enabled?, do: send(self(), :sync_presence)
+      socket =
+        if socket.assigns.presence_enabled? do
+          send(self(), :sync_presence)
+          PresenceHandler.stamp_join_started_at(socket)
+        else
+          socket
+        end
 
       with :ok <- await_muster_join(muster_join_task, socket),
            :ok <- start_postgres_subscribe(socket, join, tenant, pg_change_params) do
@@ -180,6 +203,9 @@ defmodule RealtimeWeb.RealtimeChannel do
         msg = "Fields `role` and `exp` are required in JWT"
         maybe_log_warning(socket, "InvalidJWTToken", msg)
 
+      {:error, [message: _, claim: claim, claim_val: _]} ->
+        maybe_log_warning(socket, "InvalidJWTToken", "JWT claim `#{claim}` is invalid")
+
       {:error, :unauthorized, msg} ->
         log_error(socket, "Unauthorized", msg)
 
@@ -190,10 +216,9 @@ defmodule RealtimeWeb.RealtimeChannel do
         msg = "Too many connected users"
         log_error(socket, "ConnectionRateLimitReached", msg)
 
-      {:error, :too_many_joins} ->
-        msg = "ClientJoinRateLimitReached: Too many joins per second"
-        send(transport_pid, %Phoenix.Socket.Broadcast{event: "disconnect"})
-        {:error, %{reason: msg}}
+      # Only the join is refused, the socket stays connected
+      {:error, :too_many_node_joins} ->
+        maybe_log_error(socket, "JoinsRateLimitReached", "Too many joins per second", throttle: {1, 10_000})
 
       {:error, :increase_connection_pool} ->
         msg = "Please increase your connection pool size"
@@ -298,13 +323,14 @@ defmodule RealtimeWeb.RealtimeChannel do
     {:noreply, socket}
   end
 
-  def handle_info(:check_rate_counter, %{assigns: %{tenant: tenant_id}} = socket) do
-    with %Tenant{} = tenant <- Cache.get_tenant_by_external_id(tenant_id),
-         {:ok, %{limit: %{triggered: true}}} <- RateCounter.get(Tenants.events_per_second_rate(tenant)) do
-      shutdown_response(socket, "Too many messages per second")
-    else
-      _ -> {:noreply, socket}
+  # MessageDispatcher sends this when the events rate counter is not running on this node.
+  # The counter is for reporting only, so the limit is not enforced here.
+  def handle_info(:ensure_rate_counter, %{assigns: %{tenant: tenant_id}} = socket) do
+    with %Tenant{} = tenant <- Cache.get_tenant_by_external_id(tenant_id) do
+      RateCounter.get(Tenants.events_per_second_rate(tenant))
     end
+
+    {:noreply, socket}
   end
 
   def handle_info(%{event: @postgres_cdc_down}, socket) do
@@ -433,13 +459,8 @@ defmodule RealtimeWeb.RealtimeChannel do
   end
 
   def handle_info(:sync_presence, %{assigns: %{presence_enabled?: true}} = socket) do
-    case PresenceHandler.sync(socket) do
-      :ok ->
-        {:noreply, socket}
-
-      {:error, :rate_limit_exceeded} ->
-        shutdown_response(socket, "Too many presence messages per second")
-    end
+    {:ok, socket} = PresenceHandler.sync(socket)
+    {:noreply, socket}
   end
 
   def handle_info(:sync_presence, socket), do: {:noreply, socket}
@@ -453,12 +474,13 @@ defmodule RealtimeWeb.RealtimeChannel do
         %{assigns: %{tenant: tenant_id}} = socket
       )
       when PresenceHandler.can_read_presence?(socket) do
-    context = RealtimeWeb.Presence.Metrics.context(tenant_id, :channel)
-    {msg, envelopes} = RealtimeWeb.Presence.Metrics.strip_diff(msg)
+    context = Realtime.Presence.Metrics.context(tenant_id, :channel)
+    {msg, envelopes} = Realtime.Presence.Metrics.strip_diff(msg)
 
     push(socket, "presence_diff", msg.payload)
+    GenCounter.add(Tenants.presence_events_per_second_key(tenant_id))
 
-    RealtimeWeb.Presence.Metrics.record(envelopes, context)
+    Realtime.Presence.Metrics.record(envelopes, context)
 
     {:noreply, socket}
   end
@@ -467,43 +489,36 @@ defmodule RealtimeWeb.RealtimeChannel do
     {:noreply, socket}
   end
 
+  def handle_info({{:persisted, ref}, result}, socket) do
+    BroadcastHandler.handle_persisted(ref, result, socket)
+  end
+
+  def handle_info({:persist_timeout, ref}, socket) do
+    BroadcastHandler.handle_persisted(ref, {:error, :persistence_timeout}, socket)
+  end
+
+  def handle_info(:report_persist_rate_limited, socket) do
+    BroadcastHandler.report_rate_limited(socket)
+  end
+
   def handle_info(_, socket), do: {:noreply, socket}
 
   @impl true
   def handle_in("broadcast", payload, %{assigns: %{private?: true}} = socket) do
-    %{tenant: tenant_id} = socket.assigns
-
-    with {:ok, db_conn} <- Connect.lookup_or_start_connection(tenant_id) do
-      BroadcastHandler.handle(payload, db_conn, socket)
-    else
-      {:error, :rpc_error, error} ->
-        log_error(socket, "UnableToHandleBroadcast", error)
-        BroadcastHandler.maybe_reply_error(socket, :unable_to_handle_broadcast)
-
-      {:error, :tenant_database_unavailable} ->
-        log_error(socket, "UnableToConnectToProject", :tenant_database_unavailable)
-        BroadcastHandler.maybe_reply_error(socket, :unable_to_connect_to_project)
-
-      {:error, :tenant_db_too_many_connections} ->
-        log_error(socket, "DatabaseLackOfConnections", :tenant_db_too_many_connections)
-        BroadcastHandler.maybe_reply_error(socket, :database_lack_of_connections)
-
-      {:error, :connect_rate_limit_reached} ->
-        log_error(socket, "DatabaseConnectionRateLimitReached", :connect_rate_limit_reached)
-        BroadcastHandler.maybe_reply_error(socket, :database_connection_rate_limit_reached)
-
-      {:error, reason} when reason in [:initializing, :tenant_database_connection_initializing] ->
-        log_error(socket, "InitializingProjectConnection", reason)
-        BroadcastHandler.maybe_reply_error(socket, :initializing_project_connection)
-
-      {:error, error} ->
-        log_error(socket, "UnableToHandleBroadcast", error)
-        BroadcastHandler.maybe_reply_error(socket, :unable_to_handle_broadcast)
+    case limit_socket_broadcasts(socket) do
+      :ok -> handle_private_broadcast(payload, socket)
+      {:error, :broadcast_backlog} -> broadcast_backlog_response(socket)
     end
   end
 
   def handle_in("broadcast", payload, %{assigns: %{private?: false}} = socket) do
-    BroadcastHandler.handle(payload, socket)
+    case limit_socket_broadcasts(socket) do
+      :ok ->
+        RequestMetrics.track(:broadcast, :ws, socket.assigns.tenant, fn -> BroadcastHandler.handle(payload, socket) end)
+
+      {:error, :broadcast_backlog} ->
+        broadcast_backlog_response(socket)
+    end
   end
 
   def handle_in("presence", payload, socket) do
@@ -515,9 +530,6 @@ defmodule RealtimeWeb.RealtimeChannel do
       {:error, :client_rate_limit_exceeded} ->
         log_error(socket, "ClientPresenceRateLimitReached", :client_rate_limit_exceeded)
         shutdown_response(socket, "Client presence rate limit exceeded")
-
-      {:error, :rate_limit_exceeded} ->
-        shutdown_response(socket, "Too many presence messages per second")
 
       {:error, :payload_size_exceeded} ->
         shutdown_response(socket, "Track message size exceeded")
@@ -680,16 +692,23 @@ defmodule RealtimeWeb.RealtimeChannel do
         log_error(socket, "JwtSignerError", msg)
         shutdown_response(socket, msg)
 
+      {:error, :signature_error} ->
+        msg = "Failed to validate JWT signature"
+        log_error(socket, "JwtSignatureError", msg)
+        shutdown_response(socket, msg)
+
+      {:error, [message: _, claim: claim, claim_val: _]} ->
+        shutdown_response(socket, "JWT claim `#{claim}` is invalid")
+
       {:error, error} ->
         shutdown_response(socket, inspect(error))
     end
   end
 
   @impl true
-  def terminate(reason, %{transport_pid: transport_pid}) do
+  def terminate(reason, _socket) do
     Logger.debug("Channel terminated with reason: #{inspect(reason)}")
     :telemetry.execute([:prom_ex, :plugin, :realtime, :disconnected], %{})
-    Tracker.untrack(transport_pid)
     :ok
   end
 
@@ -702,40 +721,92 @@ defmodule RealtimeWeb.RealtimeChannel do
     wait
   end
 
-  def limit_joins(tenant, socket) do
-    rate_args = Tenants.joins_per_second_rate(tenant)
-
-    RateCounter.new(rate_args)
-
-    case RateCounter.get(rate_args) do
-      {:ok, %{limit: %{triggered: false}}} ->
-        GenCounter.add(rate_args.id)
-        :ok
-
-      {:ok, %{limit: %{triggered: true}}} ->
-        {:error, :too_many_joins}
-
-      error ->
-        log_error(socket, "UnknownErrorOnCounter", error)
-        {:error, error}
+  # The flag is read on every join so switching it off takes effect without sockets reconnecting
+  defp limit_node_joins(tenant) do
+    if FeatureFlags.enabled?(@node_join_budget_flag, tenant.external_id) and NodeJoinBudget.take(tenant) == :error do
+      {:error, :too_many_node_joins}
+    else
+      :ok
     end
   end
 
-  def limit_channels(tenant, %{transport_pid: pid} = socket) do
-    key = Tenants.channels_per_client_key(tenant)
-    count = Registry.count_match(Realtime.Registry, key, pid)
+  defp count_join(tenant) do
+    :telemetry.execute([:realtime, :channel, :joins], %{count: 1}, Realtime.Telemetry.tenant_metadata(tenant))
+  end
 
+  defp handle_private_broadcast(payload, %{assigns: %{tenant: tenant_id}} = socket) do
+    RequestMetrics.track(:broadcast, :ws, tenant_id, fn ->
+      with {:ok, db_conn} <- Connect.lookup_or_start_connection(tenant_id) do
+        BroadcastHandler.handle(payload, db_conn, socket)
+      else
+        {:error, :rpc_error, error} ->
+          log_error(socket, "UnableToHandleBroadcast", error)
+          BroadcastHandler.maybe_reply_error(socket, :unable_to_handle_broadcast)
+
+        {:error, :tenant_database_unavailable} ->
+          log_error(socket, "UnableToConnectToProject", :tenant_database_unavailable)
+          BroadcastHandler.maybe_reply_error(socket, :unable_to_connect_to_project)
+
+        {:error, :tenant_db_too_many_connections} ->
+          log_error(socket, "DatabaseLackOfConnections", :tenant_db_too_many_connections)
+          BroadcastHandler.maybe_reply_error(socket, :database_lack_of_connections)
+
+        {:error, :connect_rate_limit_reached} ->
+          log_error(socket, "DatabaseConnectionRateLimitReached", :connect_rate_limit_reached)
+          BroadcastHandler.maybe_reply_error(socket, :database_connection_rate_limit_reached)
+
+        {:error, reason} when reason in [:initializing, :tenant_database_connection_initializing] ->
+          log_error(socket, "InitializingProjectConnection", reason)
+          BroadcastHandler.maybe_reply_error(socket, :initializing_project_connection)
+
+        {:error, error} ->
+          log_error(socket, "UnableToHandleBroadcast", error)
+          BroadcastHandler.maybe_reply_error(socket, :unable_to_handle_broadcast)
+      end
+    end)
+  end
+
+  # A broadcast over the socket's limit is delayed: the channel sleeps until the bucket has a token for it. The
+  # transport keeps reading the client while the channel sleeps, so the client's messages queue up in the channel's
+  # mailbox. Past twice the burst, the channel stops instead of sleeping, so the backlog stays bounded. The flag is
+  # read on every broadcast so switching it off takes effect without reconnects
+  defp limit_socket_broadcasts(%{assigns: %{tenant: tenant_id}, private: %{broadcast_bucket: bucket}}) do
+    if FeatureFlags.enabled?(@socket_broadcast_limit_flag, tenant_id) and TokenBucket.take(bucket) == :error do
+      {:message_queue_len, queued} = Process.info(self(), :message_queue_len)
+
+      if queued > 2 * TokenBucket.burst(bucket) do
+        {:error, :broadcast_backlog}
+      else
+        wait_for_broadcast_token(bucket)
+      end
+    else
+      :ok
+    end
+  end
+
+  defp broadcast_backlog_response(socket) do
+    log_error(socket, "MessagePerSecondRateLimitReached", "Too many broadcasts queued on this socket")
+    shutdown_response(socket, "Too many broadcasts queued on this socket")
+  end
+
+  # Other channels of the socket share the bucket and can take the token first, so the take after the sleep can fail
+  defp wait_for_broadcast_token(bucket) do
+    bucket |> TokenBucket.wait_time() |> div(1_000) |> Kernel.+(1) |> Process.sleep()
+
+    if TokenBucket.take(bucket) == :error, do: wait_for_broadcast_token(bucket), else: :ok
+  end
+
+  # channels_count is the number of channels the transport already holds, set by UserSocket
+  def limit_channels(tenant, %{assigns: %{channels_count: count}} = socket) do
     cond do
       count >= tenant.max_channels_per_client ->
         {:error, :too_many_channels}
 
       count + 1 == tenant.max_channels_per_client ->
-        Registry.register(Realtime.Registry, key, pid)
         log_error(socket, "ChannelRateLimitReached", "Too many channels")
         :ok
 
       true ->
-        Registry.register(Realtime.Registry, key, pid)
         :ok
     end
   end
@@ -748,20 +819,18 @@ defmodule RealtimeWeb.RealtimeChannel do
   # task always returns a plain term instead of exiting abnormally, so its
   # link to this process can never propagate a crash back to the channel.
   defp maybe_start_muster_join(tenant_id, transport_pid) do
-    if FeatureFlags.enabled?("use_muster_channel_join", tenant_id) do
-      scope = Application.get_env(:realtime, :muster_scope)
+    scope = Application.get_env(:realtime, :muster_scope)
 
-      unless Muster.local_member?(scope, tenant_id, transport_pid) do
-        Task.async(fn ->
-          try do
-            Muster.join(scope, tenant_id, transport_pid)
-          rescue
-            e -> {:error, Exception.message(e)}
-          catch
-            :exit, reason -> {:error, reason}
-          end
-        end)
-      end
+    unless Muster.local_member?(scope, tenant_id, transport_pid) do
+      Task.async(fn ->
+        try do
+          Muster.join(scope, tenant_id, transport_pid)
+        rescue
+          e -> {:error, Exception.message(e)}
+        catch
+          :exit, reason -> {:error, reason}
+        end
+      end)
     end
   end
 
@@ -827,13 +896,13 @@ defmodule RealtimeWeb.RealtimeChannel do
   # disconnected (JWT expiry). Keep client JWT expiry short: see
   # https://supabase.com/docs/guides/realtime/authorization#updating-rls-policies
   defp confirm_token(%{assigns: assigns}) do
-    %{jwt_secret: jwt_secret, access_token: access_token} = assigns
+    %{jwt_secret: jwt_secret, access_token: access_token, tenant: tenant_id} = assigns
 
     jwt_jwks = Map.get(assigns, :jwt_jwks)
 
     with jwt_secret_dec <- Tenant.decrypt_jwt_secret(jwt_secret),
          {:ok, %{"exp" => exp} = claims} when is_integer(exp) <-
-           ChannelsAuthorization.authorize_conn(access_token, jwt_secret_dec, jwt_jwks),
+           ChannelsAuthorization.authorize_conn(access_token, jwt_secret_dec, jwt_jwks, tenant_id),
          exp_diff when exp_diff > 0 <- exp - Joken.current_time() do
       if ref = assigns[:confirm_token_ref], do: Helpers.cancel_timer(ref)
 
@@ -1055,6 +1124,7 @@ defmodule RealtimeWeb.RealtimeChannel do
     authorization_context =
       Authorization.build_authorization_params(%{
         tenant_id: socket.assigns.tenant,
+        tenant_region: Map.get(socket.assigns, :tenant_region),
         topic: topic,
         headers: Map.get(socket.assigns, :headers, []),
         claims: claims,
@@ -1173,7 +1243,13 @@ defmodule RealtimeWeb.RealtimeChannel do
     end
   end
 
-  defp maybe_replay_messages(%{"broadcast" => %{"replay" => _}}, _sub_topic, _db_conn, _tenant_id, false = _private?) do
+  defp maybe_replay_messages(
+         %{"broadcast" => %{"replay" => _}},
+         _sub_topic,
+         _db_conn,
+         _tenant_metadata,
+         false = _private?
+       ) do
     {:error, :invalid_replay_channel}
   end
 
@@ -1181,7 +1257,7 @@ defmodule RealtimeWeb.RealtimeChannel do
          %{"broadcast" => %{"replay" => replay_params}},
          sub_topic,
          db_conn,
-         tenant_id,
+         tenant_metadata,
          true = _private?
        )
        when is_map(replay_params) do
@@ -1190,7 +1266,7 @@ defmodule RealtimeWeb.RealtimeChannel do
     with {:ok, messages, message_ids} <-
            Realtime.Messages.replay(
              db_conn,
-             tenant_id,
+             tenant_metadata,
              sub_topic,
              replay_params["since"] || replay_defaults.since,
              replay_params["limit"] || replay_defaults.limit

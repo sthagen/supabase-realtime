@@ -5,6 +5,7 @@ defmodule Extensions.PostgresCdcRls.ReplicationPollerTest do
   use Mimic
 
   import ExUnit.CaptureLog
+  import WaitForIt
 
   alias Extensions.PostgresCdcRls.MessageDispatcher
   alias Extensions.PostgresCdcRls.ReplicationPoller, as: Poller
@@ -38,13 +39,13 @@ defmodule Extensions.PostgresCdcRls.ReplicationPollerTest do
       :telemetry.attach_many(
         __MODULE__,
         [
+          [:realtime, :replication, :poller, :start],
           [:realtime, :replication, :poller, :query, :stop],
           [:realtime, :replication, :poller, :query, :exception],
           [:realtime, :replication, :poller, :prepare, :exception],
           [:realtime, :replication, :poller, :stop],
           [:realtime, :replication, :poller, :exception],
-          [:realtime, :replication, :poller, :changes, :dispatch],
-          [:realtime, :replication, :poller, :changes, :skip]
+          [:realtime, :replication, :poller, :changes, :dispatch]
         ],
         &__MODULE__.handle_telemetry/4,
         pid: self()
@@ -89,11 +90,19 @@ defmodule Extensions.PostgresCdcRls.ReplicationPollerTest do
 
       start_link_supervised!({Poller, args})
 
+      assert_receive {:telemetry, [:realtime, :replication, :poller, :start], %{system_time: _},
+                      %{tenant: ^tenant_id, tenant_region: "us-east-1"}},
+                     1000
+
+      assert_receive {:telemetry, [:realtime, :replication, :poller, :prepare, :exception], %{},
+                      %{tenant: ^tenant_id, tenant_region: "us-east-1", reason: "prepare failed"}},
+                     1000
+
       assert_receive {
                        :telemetry,
                        [:realtime, :replication, :poller, :query, :stop],
                        %{duration: _},
-                       %{tenant: ^tenant_id}
+                       %{tenant: ^tenant_id, tenant_region: "us-east-1"}
                      },
                      2000
     end
@@ -148,6 +157,10 @@ defmodule Extensions.PostgresCdcRls.ReplicationPollerTest do
       # Wait for the first poll
       assert_receive {:telemetry, [:realtime, :replication, :poller, :query, :stop], _, %{tenant: ^tenant_id}}, 1000
 
+      assert_receive {:telemetry, [:realtime, :replication, :poller, :query, :exception], %{},
+                      %{tenant: ^tenant_id, tenant_region: "us-east-1", reason: :object_in_use}},
+                     1000
+
       # Advance retry_count past threshold and send another poll
       :sys.replace_state(pid, fn state -> %{state | retry_count: 4} end)
       send(pid, :poll)
@@ -167,11 +180,26 @@ defmodule Extensions.PostgresCdcRls.ReplicationPollerTest do
       :sys.replace_state(pid, fn state -> %{state | retry_count: 6} end)
       send(pid, :poll)
 
+      assert_receive {:telemetry, [:realtime, :replication, :poller, :query, :exception], %{},
+                      %{tenant: ^tenant_id, tenant_region: "us-east-1", reason: %Postgrex.Error{message: "boom"}}},
+                     1000
+
       assert_receive {:telemetry, [:realtime, :replication, :poller, :stop], %{duration: _},
-                      %{tenant: ^tenant_id, reason: {:shutdown, :max_retries_reached}}},
+                      %{tenant: ^tenant_id, tenant_region: "us-east-1", reason: {:shutdown, :max_retries_reached}}},
                      1000
 
       assert_receive {:DOWN, ^ref, :process, ^pid, {:shutdown, :max_retries_reached}}, 1000
+    end
+
+    test "emits the exception event when it stops abnormally", %{args: args} do
+      tenant_id = args["id"]
+      pid = start_supervised!({Poller, args}, restart: :temporary)
+
+      capture_log(fn -> GenServer.stop(pid, :boom) end)
+
+      assert_receive {:telemetry, [:realtime, :replication, :poller, :exception], %{duration: _},
+                      %{tenant: ^tenant_id, tenant_region: "us-east-1", kind: :exit, reason: :boom}},
+                     1000
     end
 
     test "handles no new changes", %{args: args, tenant: tenant} do
@@ -218,7 +246,7 @@ defmodule Extensions.PostgresCdcRls.ReplicationPollerTest do
       reject(&TenantBroadcaster.pubsub_direct_broadcast/6)
 
       # Broadcast to the whole cluster due to missing node information
-      expect(TenantBroadcaster, :pubsub_broadcast, fn ^tenant_id,
+      expect(TenantBroadcaster, :pubsub_broadcast, fn %{tenant: ^tenant_id, tenant_region: "us-east-1"},
                                                       "realtime:postgres:" <> ^tenant_id,
                                                       {"INSERT", change_json, _sub_ids},
                                                       MessageDispatcher,
@@ -265,7 +293,7 @@ defmodule Extensions.PostgresCdcRls.ReplicationPollerTest do
       reject(&TenantBroadcaster.pubsub_direct_broadcast/6)
 
       # Broadcast to the whole cluster due to missing node information
-      expect(TenantBroadcaster, :pubsub_broadcast, fn ^tenant_id,
+      expect(TenantBroadcaster, :pubsub_broadcast, fn %{tenant: ^tenant_id, tenant_region: "us-east-1"},
                                                       "realtime:postgres:" <> ^tenant_id,
                                                       {"INSERT", change_json, _sub_ids},
                                                       MessageDispatcher,
@@ -314,7 +342,7 @@ defmodule Extensions.PostgresCdcRls.ReplicationPollerTest do
       reject(&TenantBroadcaster.pubsub_direct_broadcast/6)
 
       # Broadcast to the whole cluster due to missing node information
-      expect(TenantBroadcaster, :pubsub_broadcast, fn ^tenant_id,
+      expect(TenantBroadcaster, :pubsub_broadcast, fn %{tenant: ^tenant_id, tenant_region: "us-east-1"},
                                                       "realtime:postgres:" <> ^tenant_id,
                                                       {"INSERT", change_json, _sub_ids},
                                                       MessageDispatcher,
@@ -370,7 +398,12 @@ defmodule Extensions.PostgresCdcRls.ReplicationPollerTest do
 
       # # Broadcast to the exact nodes only
       expect(TenantBroadcaster, :pubsub_direct_broadcast, 2, fn
-        _node, ^tenant_id, ^topic, {"INSERT", change_json, _sub_ids}, MessageDispatcher, :postgres_changes ->
+        _node,
+        %{tenant: ^tenant_id, tenant_region: "us-east-1"},
+        ^topic,
+        {"INSERT", change_json, _sub_ids},
+        MessageDispatcher,
+        :postgres_changes ->
           assert Jason.decode!(change_json) == Jason.decode!(@change_json)
           :ok
       end)
@@ -407,6 +440,33 @@ defmodule Extensions.PostgresCdcRls.ReplicationPollerTest do
       rate = Realtime.Tenants.db_events_per_second_rate(tenant)
       assert {:ok, %RateCounter{sum: sum}} = RateCounterHelper.tick!(rate)
       assert sum == 3
+    end
+
+    test "restarts the rate counter with a raised max_events_per_second", %{args: args, tenant: tenant} do
+      tenant_id = args["id"]
+      stub(TenantBroadcaster, :pubsub_broadcast, fn _, _, _, _, _ -> :ok end)
+
+      start_link_supervised!({Poller, args})
+      assert_receive {:telemetry, [:realtime, :replication, :poller, :query, :stop], _, %{tenant: ^tenant_id}}, 500
+
+      rate = Realtime.Tenants.db_events_per_second_rate(tenant)
+      assert {:ok, %RateCounter{limit: %{value: 123}}} = RateCounterHelper.tick!(rate)
+
+      {:ok, tenant} = Realtime.Api.update_tenant_by_external_id(tenant_id, %{"max_events_per_second" => 1_000})
+
+      # The update stops the RateCounter; the next get/1 starts a new one once its cache entry expires
+      wait!(Cachex.get(RateCounter, rate.id) == {:ok, nil}, timeout: 3_000, interval: 50)
+
+      # A poll that returns changes is what gets the RateCounter again
+      expect(Replications, :list_changes, fn _, _ -> build_result([Ecto.UUID.bingenerate()]) end)
+
+      wait!(Registry.lookup(Realtime.Registry.Unique, {RateCounter, :rate_counter, rate.id}) != [],
+        timeout: 2_000,
+        interval: 20
+      )
+
+      rate = Realtime.Tenants.db_events_per_second_rate(tenant)
+      assert {:ok, %RateCounter{limit: %{value: 1_000}}} = RateCounterHelper.tick!(rate)
     end
 
     test "does not poll WAL when publication has no tables", %{args: args} do

@@ -18,7 +18,7 @@ defmodule Extensions.PostgresCdcRls.ReplicationPoller do
   Each `:poll` calls `Replications.list_changes/2`, which drains the slot and
   fans changes out to subscriber nodes. Reschedule cadence depends on activity:
 
-    * rows processed → poll again immediately
+    * rows processed, or a full batch of raw slot changes → poll again immediately
     * raw slot changes present but nothing for subscribers → poll after `poll_interval_ms` (+ jitter)
     * fully idle → back off to `poll_interval_ms * @idle_multiplier`.
 
@@ -95,7 +95,9 @@ defmodule Extensions.PostgresCdcRls.ReplicationPoller do
 
     RateCounter.new(rate_counter_args)
 
-    start_time = Realtime.Telemetry.start([:realtime, :replication, :poller], %{tenant: tenant_id})
+    # The tenant and the region of its database, for the metadata of every event of this poller.
+    tenant_metadata = Realtime.Telemetry.tenant_metadata(tenant)
+    start_time = Realtime.Telemetry.start([:realtime, :replication, :poller], tenant_metadata)
 
     state = %{
       backoff: Backoff.new(backoff_min: 100, backoff_max: 5_000, backoff_type: :rand_exp),
@@ -109,6 +111,7 @@ defmodule Extensions.PostgresCdcRls.ReplicationPoller do
       retry_count: 0,
       slot_name: extension["slot_name"] <> slot_name_suffix(),
       tenant_id: tenant_id,
+      tenant_metadata: tenant_metadata,
       rate_counter_args: rate_counter_args,
       subscribers_nodes_table: args["subscribers_nodes_table"],
       start_time: start_time,
@@ -121,13 +124,11 @@ defmodule Extensions.PostgresCdcRls.ReplicationPoller do
   end
 
   @impl true
-  def terminate(reason, %{start_time: start_time, tenant_id: tenant_id}) do
+  def terminate(reason, %{start_time: start_time, tenant_metadata: tenant_metadata}) do
     if reason in [:normal, :shutdown] or match?({:shutdown, _}, reason) do
-      Realtime.Telemetry.stop([:realtime, :replication, :poller], start_time, %{tenant: tenant_id, reason: reason})
+      Realtime.Telemetry.stop([:realtime, :replication, :poller], start_time, Map.put(tenant_metadata, :reason, reason))
     else
-      Realtime.Telemetry.exception([:realtime, :replication, :poller], start_time, :exit, reason, [], %{
-        tenant: tenant_id
-      })
+      Realtime.Telemetry.exception([:realtime, :replication, :poller], start_time, :exit, reason, [], tenant_metadata)
     end
   end
 
@@ -169,7 +170,7 @@ defmodule Extensions.PostgresCdcRls.ReplicationPoller do
           max_record_bytes: max_record_bytes,
           max_changes: max_changes,
           conn: conn,
-          tenant_id: tenant_id,
+          tenant_metadata: tenant_metadata,
           subscribers_nodes_table: subscribers_nodes_table,
           rate_counter_args: rate_counter_args
         } = state
@@ -189,15 +190,15 @@ defmodule Extensions.PostgresCdcRls.ReplicationPoller do
     ]
 
     {time, list_changes} = :timer.tc(Replications, :list_changes, args)
-    record_list_changes_telemetry(time, tenant_id)
+    record_list_changes_telemetry(time, tenant_metadata)
 
-    case handle_list_changes_result(list_changes, subscribers_nodes_table, tenant_id, rate_counter_args) do
+    case handle_list_changes_result(list_changes, subscribers_nodes_table, tenant_metadata, rate_counter_args) do
       {:ok, {processed_count, slot_changes_count}} ->
         backoff = Backoff.reset(backoff)
 
         pool_ref =
           cond do
-            processed_count > 0 ->
+            processed_count > 0 or slot_changes_count >= max_changes ->
               send(self(), :poll)
               nil
 
@@ -216,10 +217,11 @@ defmodule Extensions.PostgresCdcRls.ReplicationPoller do
         [_, db_pid] = Regex.run(~r/PID\s(\d*)$/, msg)
         db_pid = String.to_integer(db_pid)
 
-        Realtime.Telemetry.execute([:realtime, :replication, :poller, :query, :exception], %{}, %{
-          tenant: tenant_id,
-          reason: :object_in_use
-        })
+        Realtime.Telemetry.execute(
+          [:realtime, :replication, :poller, :query, :exception],
+          %{},
+          Map.put(tenant_metadata, :reason, :object_in_use)
+        )
 
         case Replications.get_pg_stat_activity_diff(conn, db_pid) do
           {:ok, diff} ->
@@ -242,10 +244,11 @@ defmodule Extensions.PostgresCdcRls.ReplicationPoller do
       {:error, reason} ->
         log_error("PoolingReplicationError", reason)
 
-        Realtime.Telemetry.execute([:realtime, :replication, :poller, :query, :exception], %{}, %{
-          tenant: tenant_id,
-          reason: reason
-        })
+        Realtime.Telemetry.execute(
+          [:realtime, :replication, :poller, :query, :exception],
+          %{},
+          Map.put(tenant_metadata, :reason, reason)
+        )
 
         retry_or_stop(state, reason)
     end
@@ -326,7 +329,7 @@ defmodule Extensions.PostgresCdcRls.ReplicationPoller do
          %{
            conn: conn,
            slot_name: slot_name,
-           tenant_id: tenant_id,
+           tenant_metadata: tenant_metadata,
            publication: publication,
            check_oid_ref: check_oid_ref
          } = state
@@ -365,10 +368,11 @@ defmodule Extensions.PostgresCdcRls.ReplicationPoller do
       {:error, error} ->
         log_error("PoolingReplicationPreparationError", error)
 
-        Realtime.Telemetry.execute([:realtime, :replication, :poller, :prepare, :exception], %{}, %{
-          tenant: tenant_id,
-          reason: error
-        })
+        Realtime.Telemetry.execute(
+          [:realtime, :replication, :poller, :prepare, :exception],
+          %{},
+          Map.put(tenant_metadata, :reason, error)
+        )
 
         retry_or_stop(state, error)
     end
@@ -402,12 +406,24 @@ defmodule Extensions.PostgresCdcRls.ReplicationPoller do
 
   defp supported_standby(synchronous_standby, _orioledb), do: synchronous_standby
 
-  defp record_list_changes_telemetry(time, tenant_id) do
-    Realtime.Telemetry.execute(
-      [:realtime, :replication, :poller, :query, :stop],
-      %{duration: time},
-      %{tenant: tenant_id}
-    )
+  # A limit change stops the RateCounter and the poller is what starts it again, so build fresh args from the
+  # cached tenant when it's missing instead of reusing the ones from init. Only the id of the args kept in state
+  # is reliable, their limit may be stale
+  defp get_rate_counter(tenant_id, %RateCounter.Args{id: id} = rate_counter_args) do
+    case RateCounter.find(id) do
+      {:ok, rate_counter} ->
+        {:ok, rate_counter}
+
+      {:error, :not_found} ->
+        case Tenants.Cache.get_tenant_by_external_id(tenant_id) do
+          %Realtime.Api.Tenant{} = tenant -> tenant |> Tenants.db_events_per_second_rate() |> RateCounter.get()
+          nil -> RateCounter.get(rate_counter_args)
+        end
+    end
+  end
+
+  defp record_list_changes_telemetry(time, tenant_metadata) do
+    Realtime.Telemetry.execute([:realtime, :replication, :poller, :query, :stop], %{duration: time}, tenant_metadata)
   end
 
   defp handle_list_changes_result(
@@ -417,7 +433,7 @@ defmodule Extensions.PostgresCdcRls.ReplicationPoller do
             rows: [_ | _] = rows
           }},
          subscribers_nodes_table,
-         tenant_id,
+         %{tenant: tenant_id} = tenant_metadata,
          rate_counter_args
        ) do
     expected_columns = @expected_columns
@@ -435,51 +451,39 @@ defmodule Extensions.PostgresCdcRls.ReplicationPoller do
         _ -> rows
       end
 
-    case RateCounter.get(rate_counter_args) do
-      {:ok, %{limit: %{triggered: true}}} ->
-        if real_rows != [] do
-          Realtime.Telemetry.execute(
-            [:realtime, :replication, :poller, :changes, :skip],
-            %{count: length(real_rows)},
-            %{tenant: tenant_id, reason: :rate_limited}
-          )
-        end
+    if real_rows != [], do: get_rate_counter(tenant_id, rate_counter_args)
 
-        :ok
+    topic = "realtime:postgres:" <> tenant_id
 
-      _ ->
-        topic = "realtime:postgres:" <> tenant_id
+    for row <- real_rows,
+        change <- row |> generate_record() |> List.wrap() do
+      Realtime.GenCounter.add(rate_counter_args.id, MapSet.size(change.subscription_ids))
 
-        for row <- real_rows,
-            change <- row |> generate_record() |> List.wrap() do
-          Realtime.GenCounter.add(rate_counter_args.id, MapSet.size(change.subscription_ids))
+      payload = Jason.encode!(change)
 
-          payload = Jason.encode!(change)
-
-          case collect_subscription_nodes(subscribers_nodes_table, change.subscription_ids) do
-            {:ok, nodes} ->
-              for {node, subscription_ids} <- nodes do
-                TenantBroadcaster.pubsub_direct_broadcast(
-                  node,
-                  tenant_id,
-                  topic,
-                  # Send only the subscription IDs relevant to this node
-                  {change.type, payload, MapSet.new(subscription_ids)},
-                  MessageDispatcher,
-                  :postgres_changes
-                )
-              end
-
-            {:error, :node_not_found} ->
-              TenantBroadcaster.pubsub_broadcast(
-                tenant_id,
-                topic,
-                {change.type, payload, change.subscription_ids},
-                MessageDispatcher,
-                :postgres_changes
-              )
+      case collect_subscription_nodes(subscribers_nodes_table, change.subscription_ids) do
+        {:ok, nodes} ->
+          for {node, subscription_ids} <- nodes do
+            TenantBroadcaster.pubsub_direct_broadcast(
+              node,
+              tenant_metadata,
+              topic,
+              # Send only the subscription IDs relevant to this node
+              {change.type, payload, MapSet.new(subscription_ids)},
+              MessageDispatcher,
+              :postgres_changes
+            )
           end
-        end
+
+        {:error, :node_not_found} ->
+          TenantBroadcaster.pubsub_broadcast(
+            tenant_metadata,
+            topic,
+            {change.type, payload, change.subscription_ids},
+            MessageDispatcher,
+            :postgres_changes
+          )
+      end
     end
 
     {:ok, {length(real_rows), slot_changes_count}}
